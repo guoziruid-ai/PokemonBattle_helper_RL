@@ -1,0 +1,12 @@
+poke-env==0.17.0
+gymnasium==1.1.1
+numpy>=2.0.2
+scipy>=1.11.0
+pyyaml>=6.0
+matplotlib>=3.8.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+httpx>=0.27.0
+pytest>=8.0.0,<9.0.0
+# Install CUDA PyTorch separately inside .venv via:
+# pip install torch --index-url https://download.pytorch.org/whl/cu124

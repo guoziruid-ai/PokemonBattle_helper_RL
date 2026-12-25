@@ -1,0 +1,46 @@
+showdown:
+  host: 127.0.0.1
+  port: 8000
+  auto_start: true
+  startup_timeout: 25.0
+
+env:
+  battle_format: gen9vgc2025regi
+  accept_open_team_sheet: true
+  choose_on_teampreview: true
+  hp_reward_weight: 0.25
+  faint_reward_weight: 0.50
+  win_reward: 2.0
+  strict_actions: true
+
+model:
+  d_model: 128
+  n_heads: 4
+  n_layers: 2
+  ff_dim: 256
+  dropout: 0.0
+  action_embed_dim: 32
+
+ppo:
+  episodes: 200
+  mode: selfplay
+  device: auto
+  seed: 42
+  learning_rate: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  value_coef: 0.5
+  entropy_coef: 0.015
+  max_grad_norm: 0.5
+  update_every_episodes: 4
+  ppo_epochs: 4
+  minibatch_size: 64
+  snapshot_interval: 20
+  max_snapshots: 8
+  heuristic_mix_prob: 0.25
+
+meta:
+  battle_format: gen9vgc2025regi
+  games_per_pair: 4
+  accept_open_team_sheet: true

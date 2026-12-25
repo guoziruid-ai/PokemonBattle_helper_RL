@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vgc-rl"
+version = "0.1.0"
+description = "Gen 9 VGC Doubles Reinforcement Learning Assistant & Meta Exploration Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "poke-env>=0.17.0",
+    "gymnasium>=1.0.0",
+    "numpy>=2.0.0",
+    "scipy>=1.11.0",
+    "torch>=2.4.0",
+    "pyyaml>=6.0",
+    "matplotlib>=3.8.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0,<9.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

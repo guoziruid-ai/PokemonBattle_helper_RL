@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# IDEs
+.idea/
+.vscode/
+
+# Local Showdown runtime & outputs
+external/pokemon-showdown/
+outputs/
+checkpoints/
+replays/
+logs/
+*.pt
+*.ckpt

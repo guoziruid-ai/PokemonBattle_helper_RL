@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gen 9 VGC RL 实时分析与配队模拟工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">⚡ Gen 9 VGC RL 实时分析与配队模拟工作台</div>
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="sim">⚔️ 实时模拟对战 & AI 副驾</button>
+      <button class="tab-btn" data-tab="builder">🛠️ 手动可视化配队</button>
+      <button class="tab-btn" data-tab="live">📡 PlayShowdown 游戏内实时分析</button>
+    </nav>
+    <div class="topbar-right">
+      <select id="global-lang" title="语言模式">
+        <option value="bilingual">双语 (中/英)</option>
+        <option value="zh">纯中文</option>
+        <option value="en">English</option>
+      </select>
+      <span id="status-gpu" class="pill">Device: ...</span>
+      <span id="status-sd" class="pill">Showdown: ...</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: Interactive Human-vs-AI Simulation & Batch Benchmark -->
+    <section id="tab-sim" class="tab-panel active">
+      <div class="toolbar">
+        <div>
+          <label>P1 我方阵容:</label>
+          <select id="sim-p1-team"></select>
+        </div>
+        <div>
+          <label>P2 对手阵容:</label>
+          <select id="sim-p2-team"></select>
+        </div>
+        <div>
+          <label>赛制:</label>
+          <select id="sim-format">
+            <option value="gen9vgc2025regi">Gen 9 VGC 2025 Reg I</option>
+            <option value="gen9vgc2024regg">Gen 9 VGC 2024 Reg G</option>
+          </select>
+        </div>
+        <div>
+          <label>P2 AI:</label>
+          <select id="sim-p2-agent">
+            <option value="heuristic">战术启发式 (Heuristic)</option>
+            <option value="rl">RL 策略模型 (PPO)</option>
+            <option value="random">随机基线 (Random)</option>
+          </select>
+        </div>
+        <button id="btn-sim-start" class="btn primary">▶ 开始交互模拟对战</button>
+        <button id="btn-sim-batch" class="btn amber">📊 批量模拟 (3局 + 报告)</button>
+        <button id="btn-sim-export" class="btn success" style="display:none;">📄 导出本局 PDF/PNG 复盘</button>
+        <span id="sim-export-links" style="font-size:12px;"></span>
+      </div>
+
+      <div id="batch-result-box" class="card" style="display:none;"></div>
+
+      <div class="grid-2">
+        <!-- Left: Interactive Game Arena -->
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <span id="sim-arena-title">对战战场 (请点击上方「开始交互模拟对战」)</span>
+              <span id="sim-phase-badge" class="pill">未开局</span>
+            </div>
+            <div id="sim-board-container">
+              <div style="color:var(--muted);padding:24px;text-align:center;">
+                可在「🛠️ 手动可视化配队」中自由编辑并保存自定义阵容，然后在此进行实时人机交互模拟对战，右侧将每回合毫秒级推送 AI 选出/招式推荐与可能结果热力图。
+              </div>
+            </div>
+            <div id="sim-controls-container" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">📜 实时回合战报与决策审计流</div>
+            <div id="sim-turn-feed" style="max-height:240px;overflow-y:auto;color:var(--muted);">暂无战报</div>
+          </div>
+        </div>
+
+        <!-- Right: Real-Time AI Copilot & Heatmap -->
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <span>🧠 实时 AI 决策建议与胜率估值</span>
+              <span id="sim-winprob-badge" class="pill">胜率 --%</span>
+            </div>
+            <div id="sim-wincurve-svg" style="margin-bottom:8px;"></div>
+            <div id="sim-recs-container" style="color:var(--muted);">开局后自动实时计算 Top-5 候选选出 / 联合招式</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">🔥 我方候选 × 对手可能响应：可能结果收益矩阵</div>
+            <div id="sim-heatmap-container" style="color:var(--muted);">等待对战数据...</div>
+            <div id="sim-audit-box" style="margin-top:10px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Custom Visual Bilingual Team Builder -->
+    <section id="tab-builder" class="tab-panel">
+      <div class="toolbar">
+        <div>
+          <label>自定义队伍中文名:</label>
+          <input id="tb-name-zh" placeholder="例如: 我的密勒顿反空间队" style="width:185px;" />
+        </div>
+        <div>
+          <label>英文名:</label>
+          <input id="tb-name-en" placeholder="e.g. Custom Miraidon" style="width:165px;" />
+        </div>
+        <div>
+          <label>校验规则:</label>
+          <select id="tb-format">
+            <option value="gen9vgc2025regi">Gen 9 VGC 2025 Reg I</option>
+            <option value="gen9vgc2024regg">Gen 9 VGC 2024 Reg G</option>
+          </select>
+        </div>
+        <button id="btn-tb-validate" class="btn amber">✅ Showdown 官方规则校验</button>
+        <button id="btn-tb-save" class="btn success">💾 保存阵容</button>
+        <button id="btn-tb-battle" class="btn primary">⚔️ 用当前阵容开战</button>
+        <button id="btn-tb-toggle-paste" class="btn">📋 导入/导出 Paste</button>
+      </div>
+
+      <div id="tb-validate-banner" class="card" style="display:none;"></div>
+
+      <div id="tb-paste-drawer" class="card" style="display:none;">
+        <div class="card-title">Showdown 文本格式（Paste）双向导入 / 导出</div>
+        <textarea id="tb-paste-text" rows="10" style="width:100%;font-family:Consolas,monospace;" placeholder="粘贴 Showdown 导出的 6 只宝可梦文本..."></textarea>
+        <div style="margin-top:8px;display:flex;gap:8px;">
+          <button id="btn-tb-import-paste" class="btn primary">⬇ 解析 Paste 到可视化卡片</button>
+          <button id="btn-tb-export-paste" class="btn">⬆ 从当前卡片生成 Paste</button>
+        </div>
+      </div>
+
+      <div class="tb-layout">
+        <div class="card">
+          <div class="card-title">📚 队伍库 (内置 + 自定义)</div>
+          <div id="tb-team-list"></div>
+        </div>
+        <div>
+          <div id="tb-slots-grid" class="slots-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Live PlayShowdown In-Game Bridge -->
+    <section id="tab-live" class="tab-panel">
+      <div class="toolbar">
+        <span id="live-ws-status" class="pill">WebSocket: 连接中...</span>
+        <a href="/tools/showdown_live_advisor.user.js" target="_blank" class="btn primary">⬇ 获取 PlayShowdown 游戏内悬浮插件 (.user.js)</a>
+        <button id="btn-live-demo" class="btn amber">🧪 注入 Gen 9 VGC 实时协议流演示</button>
+        <button id="btn-live-toggle-manual" class="btn">📝 手动粘贴 Showdown 协议日志</button>
+      </div>
+
+      <div id="live-manual-box" class="card" style="display:none;">
+        <div class="card-title">手动推送 PlayShowdown 房间协议流（支持 |poke| / |showteam| / |request| / |turn|）</div>
+        <div style="display:flex;gap:8px;margin-bottom:6px;">
+          <input id="live-room-input" value="battle-gen9vgc2025regi-live1" style="width:260px;" />
+          <input id="live-user-input" value="Player" style="width:140px;" />
+          <button id="btn-live-send" class="btn primary">实时解析并分析</button>
+        </div>
+        <textarea id="live-raw-input" rows="6" style="width:100%;font-family:Consolas,monospace;" placeholder="粘贴 |request|{...} 或 Showdown 实时日志..."></textarea>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <span id="live-room-title">📡 实时监听 PlayShowdown 对局中...</span>
+              <span id="live-winprob-badge" class="pill">胜率 --%</span>
+            </div>
+            <div id="live-board-container" style="color:var(--muted);padding:16px;">
+              在浏览器安装油猴脚本 <a href="/tools/showdown_live_advisor.user.js" target="_blank" style="color:var(--cyan);">showdown_live_advisor.user.js</a> 后打开 PlayShowdown 对局，或在上方点击「注入 Gen 9 VGC 实时协议流演示」即可看到游戏内实时态势与 AI 决策分析。
+            </div>
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="card-title">🎯 游戏内实时 Top-5 推荐与可能结果热力图</div>
+            <div id="live-recs-container" style="color:var(--muted);">等待实时协议流...</div>
+            <div id="live-heatmap-container" style="margin-top:10px;"></div>
+            <div id="live-audit-box" style="margin-top:10px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Shared Bilingual Datalists populated dynamically from /api/catalog -->
+  <datalist id="dl-species"></datalist>
+  <datalist id="dl-items"></datalist>
+  <datalist id="dl-abilities"></datalist>
+  <datalist id="dl-moves"></datalist>
+  <datalist id="dl-types"></datalist>
+  <datalist id="dl-natures"></datalist>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
