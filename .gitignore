@@ -15,5 +15,10 @@ outputs/
 checkpoints/
 replays/
 logs/
+data/team/
+data/teams/
 *.pt
 *.ckpt
+
+# Cached downloaded Showdown sprite PNGs
+data/sprites_cache/

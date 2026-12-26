@@ -52,6 +52,9 @@ class ModelConfig:
     ff_dim: int = 256
     dropout: float = 0.0
     action_embed_dim: int = 32
+    use_recurrent_belief: bool = True
+    num_quantiles: int = 11
+    use_aux_belief_head: bool = True
 
 
 @dataclass
@@ -65,6 +68,9 @@ class PPOConfig:
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     value_coef: float = 0.5
+    quantile_loss_coef: float = 0.5
+    belief_loss_coef: float = 0.20
+    cts_dropout_prob: float = 0.25
     entropy_coef: float = 0.015
     max_grad_norm: float = 0.5
     update_every_episodes: int = 4

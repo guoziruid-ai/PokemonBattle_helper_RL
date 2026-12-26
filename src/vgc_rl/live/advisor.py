@@ -18,7 +18,8 @@ from poke_env.teambuilder import Teambuilder
 
 from vgc_rl.agents.heuristics import HeuristicVGCPlayer
 from vgc_rl.agents.network import VGCAutoregressivePolicy, _masked_logits
-from vgc_rl.analysis.outcome_projector import VGCOutcomeProjector
+from vgc_rl.analysis.outcome_projector import VGCOutcomeProjector, compute_adaptive_risk_score
+from vgc_rl.analysis.protocol_trace import build_reasoning_trace
 from vgc_rl.analysis.recorder import _short_action_label, _value_to_win_prob, snapshot_battle
 from vgc_rl.analysis.schema import CandidateDecision, DecisionPhase
 from vgc_rl.config import ModelConfig, resolve_device
@@ -26,10 +27,12 @@ from vgc_rl.env.action_space import (
     compute_joint_mask_table,
     describe_action,
     describe_slot_action,
+    is_mega_action,
     is_switch_action,
     is_tera_action,
 )
 from vgc_rl.env.observation import VGCStateEncoder
+from vgc_rl.i18n import tr_species
 
 logger = logging.getLogger("vgc_rl.live")
 
@@ -57,6 +60,24 @@ class LiveBattleAdvisor:
             noise_std=0.0,
         )
         self.policy = self._load_or_init_policy(checkpoint_path)
+        self._battle_hidden: dict[str, tuple[int, torch.Tensor]] = {}
+
+    def _get_or_update_hidden(
+        self, battle: DoubleBattle, obs_t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tag = getattr(battle, "battle_tag", None) or f"live_{id(battle)}"
+        turn_key = -1 if battle.teampreview else int(battle.turn)
+        cached = self._battle_hidden.get(tag)
+        if cached is None or turn_key < cached[0]:
+            h_in = self.policy.init_hidden(1, device=self.device)
+        else:
+            h_in = cached[1]
+        ctx, h_next, opp_logits = self.policy.encode_with_belief(obs_t, hidden=h_in)
+        if cached is None or turn_key != cached[0]:
+            if len(self._battle_hidden) >= 64:
+                self._battle_hidden.pop(next(iter(self._battle_hidden)), None)
+            self._battle_hidden[tag] = (turn_key, h_next.detach())
+        return ctx, h_next, opp_logits
 
     def _load_or_init_policy(self, checkpoint_path: Optional[str | Path]) -> VGCAutoregressivePolicy:
         if checkpoint_path and Path(checkpoint_path).exists():
@@ -71,6 +92,7 @@ class LiveBattleAdvisor:
 
     def reload_checkpoint(self, checkpoint_path: Optional[str | Path]) -> dict[str, Any]:
         self.policy = self._load_or_init_policy(checkpoint_path)
+        self._battle_hidden = {}
         return {"checkpoint": self.checkpoint_path, "device": str(self.device)}
 
     @torch.no_grad()
@@ -79,10 +101,13 @@ class LiveBattleAdvisor:
         battle: DoubleBattle,
         *,
         top_k: Optional[int] = None,
+        lookahead_depth: int = 2,
+        risk_mode: str = "auto",
+        ots_mode: bool = True,
     ) -> dict[str, Any]:
         """Analyze a live DoubleBattle state and return a JSON-serializable bilingual analysis packet."""
-        k = top_k or self.top_k
-        snap = snapshot_battle(battle)
+        k = max(top_k or self.top_k, 6)
+        snap = snapshot_battle(battle, ots_mode=ots_mode)
 
         if battle.finished:
             return {
@@ -91,12 +116,14 @@ class LiveBattleAdvisor:
                 "phase": "finished",
                 "finished": True,
                 "won": battle.won,
+                "is_ots_mode": bool(ots_mode),
                 "board": asdict(snap),
                 "value_estimate": 3.0 if battle.won else (-3.0 if battle.lost else 0.0),
                 "win_prob": 1.0 if battle.won else (0.0 if battle.lost else 0.5),
                 "joint_entropy": 0.0,
                 "opp_responses": [],
                 "recommendations": [],
+                "game_theory": None,
                 "legal_actions": {"slot0": [], "slot1_given_0": {}},
                 "audit": None,
                 "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -110,12 +137,19 @@ class LiveBattleAdvisor:
         else:
             phase = "battle"
 
-        obs = self.encoder.encode(battle)
+        obs, belief = self.encoder.encode_with_belief(
+            battle,
+            mask_unrevealed_opp=(not ots_mode),
+            ots_mode=ots_mode,
+        )
         mask_table = compute_joint_mask_table(battle)
 
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
-        ctx = self.policy.encode_context(obs_t)
-        value = float(self.policy.value_head(ctx).squeeze(-1).item())
+        ctx, _, opp_brought_logits = self._get_or_update_hidden(battle, obs_t)
+        v_dist = self.policy.predict_value_distribution(ctx)
+        value = v_dist.mean
+        win_prob = _value_to_win_prob(value)
+        nn_opp_probs = torch.sigmoid(opp_brought_logits).squeeze(0).cpu().numpy()
 
         m0_t = torch.as_tensor(mask_table.slot0_mask, dtype=torch.float32, device=self.device).unsqueeze(0)
         logits0 = _masked_logits(self.policy.slot0_head(ctx), m0_t)
@@ -154,11 +188,29 @@ class LiveBattleAdvisor:
             scored_pairs.append((p0 * p1, (ca0, ca1), p0, p1))
         scored_pairs.sort(key=lambda x: x[0], reverse=True)
 
-        selected_entries = scored_pairs[:k]
-        if heur_pair not in {e[1] for e in selected_entries}:
+        # Build a strategically complete candidate pool: RL Top-4 + Top-3 tactical heuristic lines
+        selected_entries = scored_pairs[: max(4, k - 2)]
+        selected_set = {e[1] for e in selected_entries}
+        if not battle.teampreview and not any(battle.force_switch):
+            heur_ranked: list[tuple[float, tuple[int, int]]] = []
+            for ca0, ca1 in mask_table.valid_pairs:
+                hs = float(
+                    self._heuristic._score_single_slot_action(battle, ca0, 0)
+                    + self._heuristic._score_single_slot_action(battle, ca1, 1)
+                )
+                heur_ranked.append((hs, (ca0, ca1)))
+            heur_ranked.sort(key=lambda x: x[0], reverse=True)
+            for _, h_pair in heur_ranked[:3]:
+                if h_pair not in selected_set and len(selected_entries) < k + 1:
+                    found = next((e for e in scored_pairs if e[1] == h_pair), None)
+                    if found is not None:
+                        selected_entries.append(found)
+                        selected_set.add(h_pair)
+        if heur_pair not in selected_set:
             found = next((e for e in scored_pairs if e[1] == heur_pair), None)
             if found is not None:
                 selected_entries.append(found)
+                selected_set.add(heur_pair)
 
         top_policy_pair = selected_entries[0][1] if selected_entries else mask_table.valid_pairs[0]
         candidates: list[CandidateDecision] = []
@@ -197,10 +249,47 @@ class LiveBattleAdvisor:
             candidates,
             joint_entropy=joint_ent,
             heuristic_best_action=heur_pair,
+            win_prob=win_prob,
+            value_std=v_dist.std,
+            lookahead_depth=lookahead_depth,
+            risk_mode=risk_mode,
+            top_m_opp=5,
         )
+        gt = self.projector.last_game_theory
 
-        # Also sort a recommendation view highlighting best counterfactual EV
-        best_ev_pair = max(candidates, key=lambda c: c.expected_outcome_score).action if candidates else top_policy_pair
+        # Highlight best risk-adjusted EV and best Zero-Sum Nash Max-Min action
+        best_ev_pair = (
+            max(candidates, key=lambda c: c.adaptive_risk_score if not battle.teampreview else c.expected_outcome_score).action
+            if candidates
+            else top_policy_pair
+        )
+        if gt and gt.get("row_nash_probs") and len(gt["row_nash_probs"]) == len(candidates):
+            best_nash_idx = int(np.argmax(gt["row_nash_probs"]))
+            best_nash_pair = candidates[best_nash_idx].action
+        else:
+            best_nash_pair = best_ev_pair
+        eff_wp = {"protect_lead": 0.80, "balanced": 0.50, "comeback": 0.20}.get(risk_mode, win_prob)
+        _, risk_regime = compute_adaptive_risk_score(0.0, 0.0, 0.0, eff_wp)
+
+        opp_belief_payload = []
+        for idx, opp_mon in enumerate(belief.opp_roster[:6]):
+            key = (opp_mon.base_species or opp_mon.species).lower()
+            ob = belief.opp_beliefs.get(key)
+            if ob is None:
+                continue
+            nn_p = float(nn_opp_probs[idx]) if idx < len(nn_opp_probs) else ob.brought_prob
+            blended_p = 1.0 if ob.revealed else (0.0 if ob.eliminated else float(np.clip(0.65 * ob.brought_prob + 0.35 * nn_p, 0.0, 1.0)))
+            opp_belief_payload.append(
+                {
+                    "species": tr_species(opp_mon.species, "en"),
+                    "species_zh": tr_species(opp_mon.species, "zh"),
+                    "revealed": ob.revealed,
+                    "eliminated": ob.eliminated,
+                    "brought_prob": blended_p,
+                    "info_completeness": ob.info_completeness,
+                    "speed_range": [round(ob.min_eff_speed, 1), round(ob.max_eff_speed, 1)],
+                }
+            )
 
         # Build structured legal actions for interactive controls
         slot0_options = []
@@ -212,6 +301,7 @@ class LiveBattleAdvisor:
                     "label_zh": describe_slot_action(battle, a0, 0, lang="zh"),
                     "label_en": describe_slot_action(battle, a0, 0, lang="en"),
                     "is_switch": is_switch_action(a0),
+                    "is_mega": is_mega_action(a0),
                     "is_tera": is_tera_action(a0),
                     "prob": float(probs0[a0]),
                 }
@@ -224,6 +314,7 @@ class LiveBattleAdvisor:
                     "label_zh": describe_slot_action(battle, a1, 1, lang="zh"),
                     "label_en": describe_slot_action(battle, a1, 1, lang="en"),
                     "is_switch": is_switch_action(a1),
+                    "is_mega": is_mega_action(a1),
                     "is_tera": is_tera_action(a1),
                     "prob": float(probs1_map[a0][a1]) if a0 in probs1_map else 0.0,
                 }
@@ -231,11 +322,33 @@ class LiveBattleAdvisor:
             ]
 
         recs_payload = []
-        for c in candidates:
+        elim_row_map = {e["index"]: e for e in (gt.get("eliminated_rows", []) if gt else [])}
+        for idx, c in enumerate(candidates):
             d = asdict(c)
             d["is_heuristic_best"] = (c.action == heur_pair)
             d["is_best_ev"] = (c.action == best_ev_pair)
+            d["is_nash_best"] = (c.action == best_nash_pair)
+            d["nash_prob"] = float(gt["row_nash_probs"][idx]) if (gt and idx < len(gt.get("row_nash_probs", []))) else 0.0
+            d["maxmin_value"] = float(gt["row_maxmin_values"][idx]) if (gt and idx < len(gt.get("row_maxmin_values", []))) else c.worst_case_score
+            d["nash_ev"] = float(gt["row_nash_evs"][idx]) if (gt and idx < len(gt.get("row_nash_evs", []))) else c.expected_outcome_score
+            d["is_dominated"] = idx in elim_row_map
+            d["dominated_by"] = elim_row_map[idx]["dominated_by"] if idx in elim_row_map else None
             recs_payload.append(d)
+
+        reasoning = build_reasoning_trace(
+            battle,
+            belief=belief,
+            value_mean=value,
+            value_std=v_dist.std,
+            value_cvar=v_dist.cvar_20,
+            win_prob=win_prob,
+            risk_regime=risk_regime,
+            joint_entropy=joint_ent,
+            candidates=candidates,
+            opp_responses=opp_resps,
+            game_theory=gt,
+            audit=audit,
+        )
 
         return {
             "battle_tag": battle.battle_tag,
@@ -245,11 +358,23 @@ class LiveBattleAdvisor:
             "won": battle.won,
             "board": asdict(snap),
             "value_estimate": value,
-            "win_prob": _value_to_win_prob(value),
+            "value_std": v_dist.std,
+            "value_cvar_20": v_dist.cvar_20,
+            "value_top_20": v_dist.top_20,
+            "win_prob": win_prob,
+            "risk_regime": risk_regime,
+            "risk_mode": risk_mode,
+            "lookahead_depth": lookahead_depth,
+            "is_ots_mode": belief.is_ots_mode,
+            "opp_info_completeness": belief.avg_opp_info_completeness,
+            "opp_brought_belief": opp_belief_payload,
             "joint_entropy": joint_ent,
             "opp_responses": [asdict(r) for r in opp_resps],
             "recommendations": recs_payload,
+            "game_theory": gt,
+            "reasoning": reasoning,
             "recommended_best_ev_action": list(best_ev_pair),
+            "recommended_nash_action": list(best_nash_pair),
             "recommended_policy_action": list(top_policy_pair),
             "recommended_heuristic_action": list(heur_pair),
             "legal_actions": {

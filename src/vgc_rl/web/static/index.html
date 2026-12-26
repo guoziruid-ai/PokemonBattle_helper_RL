@@ -3,143 +3,557 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gen 9 VGC RL 实时分析与配队模拟工作台</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <title>Gen 9 VGC RL 博弈模拟与综合图鉴数据库工作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">⚡ Gen 9 VGC RL 实时分析与配队模拟工作台</div>
+    <div class="brand" data-i18n="brand">⚡ Gen 9 VGC RL 博弈推理与图鉴工作台</div>
     <nav class="nav-tabs">
-      <button class="tab-btn active" data-tab="sim">⚔️ 实时模拟对战 & AI 副驾</button>
-      <button class="tab-btn" data-tab="builder">🛠️ 手动可视化配队</button>
-      <button class="tab-btn" data-tab="live">📡 PlayShowdown 游戏内实时分析</button>
+      <button class="tab-btn active" data-tab="sim" data-i18n="tab_sim">⚔️ 单场模拟 (L2)</button>
+      <button class="tab-btn" data-tab="scenario" data-i18n="tab_scenario">🎯 单场景推演 (L1)</button>
+      <button class="tab-btn" data-tab="meta" data-i18n="tab_meta">🌐 规则环境 (L3)</button>
+      <button class="tab-btn" data-tab="dex" data-i18n="tab_dex">📚 综合图鉴与数据库</button>
+      <button class="tab-btn" data-tab="builder" data-i18n="tab_builder">🛠️ 可视化配队</button>
+      <button class="tab-btn" data-tab="live" data-i18n="tab_live">📡 PlayShowdown 实时</button>
     </nav>
     <div class="topbar-right">
-      <select id="global-lang" title="语言模式">
-        <option value="bilingual">双语 (中/英)</option>
-        <option value="zh">纯中文</option>
-        <option value="en">English</option>
-      </select>
+      <span class="pill" data-i18n="sd_dex_pill">🖼️ Showdown 官方图鉴</span>
+      <!-- Strictly bilingual ONLY at the language selector control -->
+      <label class="lang-switch-wrap" title="Switch Language / 切换语言">
+        <span>🌐 语言 / Language</span>
+        <select id="global-lang">
+          <option value="zh" selected>中文</option>
+          <option value="en">English</option>
+        </select>
+      </label>
       <span id="status-gpu" class="pill">Device: ...</span>
       <span id="status-sd" class="pill">Showdown: ...</span>
     </div>
   </header>
 
   <main class="container">
-    <!-- TAB 1: Interactive Human-vs-AI Simulation & Batch Benchmark -->
+    <!-- TAB 1 (LEVEL 2): Single Battle Interactive & Batch Simulation -->
     <section id="tab-sim" class="tab-panel active">
       <div class="toolbar">
         <div>
-          <label>P1 我方阵容:</label>
+          <label data-i18n="lbl_p1_team">P1 我方阵容:</label>
           <select id="sim-p1-team"></select>
         </div>
         <div>
-          <label>P2 对手阵容:</label>
+          <label data-i18n="lbl_p2_team">P2 对手阵容:</label>
           <select id="sim-p2-team"></select>
         </div>
         <div>
-          <label>赛制:</label>
-          <select id="sim-format">
-            <option value="gen9vgc2025regi">Gen 9 VGC 2025 Reg I</option>
-            <option value="gen9vgc2024regg">Gen 9 VGC 2024 Reg G</option>
+          <label data-i18n="lbl_format">规则赛制:</label>
+          <select id="sim-format"></select>
+        </div>
+        <div>
+          <label data-i18n="lbl_info_mode">信息透明:</label>
+          <select id="sim-ots-mode">
+            <option value="true" data-i18n="opt_ots">OTS 公开配置</option>
+            <option value="false" data-i18n="opt_cts">CTS 天梯闭表</option>
           </select>
         </div>
         <div>
-          <label>P2 AI:</label>
+          <label data-i18n="lbl_p2_agent">P2 对手引擎:</label>
           <select id="sim-p2-agent">
-            <option value="heuristic">战术启发式 (Heuristic)</option>
-            <option value="rl">RL 策略模型 (PPO)</option>
-            <option value="random">随机基线 (Random)</option>
+            <option value="heuristic" data-i18n="opt_heuristic">战术启发式</option>
+            <option value="rl_minimax" data-i18n="opt_rl_minimax">RL + Max-Min 多步博弈</option>
+            <option value="rl" data-i18n="opt_rl">RL 策略网络 (PPO)</option>
+            <option value="random" data-i18n="opt_random">随机基线</option>
           </select>
         </div>
-        <button id="btn-sim-start" class="btn primary">▶ 开始交互模拟对战</button>
-        <button id="btn-sim-batch" class="btn amber">📊 批量模拟 (3局 + 报告)</button>
-        <button id="btn-sim-export" class="btn success" style="display:none;">📄 导出本局 PDF/PNG 复盘</button>
+        <div>
+          <label data-i18n="lbl_depth">前瞻深度:</label>
+          <select id="sim-depth">
+            <option value="2" selected data-i18n="opt_depth_2">2步 Max-Min 推演</option>
+            <option value="3" data-i18n="opt_depth_3">3步 深度博弈</option>
+            <option value="1" data-i18n="opt_depth_1">1步 极速评估</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_risk">风险偏好:</label>
+          <select id="sim-risk-mode">
+            <option value="auto" data-i18n="opt_risk_auto">自适应 (按胜率切换)</option>
+            <option value="protect_lead" data-i18n="opt_risk_lead">优势求稳 (CVaR)</option>
+            <option value="balanced" data-i18n="opt_risk_bal">均势平衡</option>
+            <option value="comeback" data-i18n="opt_risk_come">劣势搏杀 (P90)</option>
+          </select>
+        </div>
+        <button id="btn-sim-start" class="btn primary" data-i18n="btn_sim_start">▶ 开始交互模拟</button>
+        <button id="btn-sim-batch" class="btn amber" data-i18n="btn_sim_batch">📊 批量模拟 (3局+报告)</button>
+        <button id="btn-sim-export" class="btn success" style="display:none;" data-i18n="btn_sim_export">📄 导出 PDF/PNG</button>
         <span id="sim-export-links" style="font-size:12px;"></span>
       </div>
 
+      <div id="sim-teams-strip" class="teams-preview-strip"></div>
       <div id="batch-result-box" class="card" style="display:none;"></div>
 
       <div class="grid-2">
-        <!-- Left: Interactive Game Arena -->
         <div>
           <div class="card">
             <div class="card-title">
-              <span id="sim-arena-title">对战战场 (请点击上方「开始交互模拟对战」)</span>
-              <span id="sim-phase-badge" class="pill">未开局</span>
+              <span id="sim-arena-title" data-i18n="sim_arena_init">可视化 2v2 双打战场与后备席状态</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span id="sim-branch-badge" class="pill purple" style="display:none;"></span>
+                <span id="sim-phase-badge" class="pill" data-i18n="sim_phase_idle">未开局</span>
+              </div>
             </div>
             <div id="sim-board-container">
-              <div style="color:var(--muted);padding:24px;text-align:center;">
-                可在「🛠️ 手动可视化配队」中自由编辑并保存自定义阵容，然后在此进行实时人机交互模拟对战，右侧将每回合毫秒级推送 AI 选出/招式推荐与可能结果热力图。
-              </div>
+              <div style="color:var(--muted);padding:26px;text-align:center;" data-i18n="sim_empty_hint"></div>
             </div>
             <div id="sim-controls-container" style="margin-top:10px;"></div>
           </div>
 
           <div class="card">
-            <div class="card-title">📜 实时回合战报与决策审计流</div>
-            <div id="sim-turn-feed" style="max-height:240px;overflow-y:auto;color:var(--muted);">暂无战报</div>
+            <div class="card-title">
+              <span data-i18n="sim_feed_title">📜 实时回合战报、双方出招顺序与随机数 (RNG) 审计流</span>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                <button id="btn-sim-undo-last" class="btn sm purple" style="display:none;" data-i18n="btn_undo_last">⏪ 回溯上一步</button>
+                <button id="btn-feed-expand-all" class="btn sm" data-i18n="btn_expand_all">📂 全部展开</button>
+                <button id="btn-feed-collapse-all" class="btn sm" data-i18n="btn_collapse_all">📁 全部收起</button>
+              </div>
+            </div>
+            <div class="mon-meta" style="margin:-4px 0 8px 0;" data-i18n="sim_feed_sub"></div>
+            <div id="sim-turn-feed" class="turn-feed-scroll" data-i18n="sim_feed_empty">暂无已执行回合</div>
           </div>
         </div>
 
-        <!-- Right: Real-Time AI Copilot & Heatmap -->
         <div>
           <div class="card">
             <div class="card-title">
-              <span>🧠 实时 AI 决策建议与胜率估值</span>
-              <span id="sim-winprob-badge" class="pill">胜率 --%</span>
+              <span data-i18n="sim_recs_title">🧠 实时 RL + Max-Min 决策建议与胜率估值</span>
+              <div>
+                <span id="sim-regime-badge" class="pill" style="margin-right:4px;">--</span>
+                <span id="sim-winprob-badge" class="pill">--%</span>
+              </div>
             </div>
             <div id="sim-wincurve-svg" style="margin-bottom:8px;"></div>
-            <div id="sim-recs-container" style="color:var(--muted);">开局后自动实时计算 Top-5 候选选出 / 联合招式</div>
+            <div id="sim-recs-container" style="color:var(--muted);" data-i18n="sim_recs_empty"></div>
           </div>
 
           <div class="card">
-            <div class="card-title">🔥 我方候选 × 对手可能响应：可能结果收益矩阵</div>
-            <div id="sim-heatmap-container" style="color:var(--muted);">等待对战数据...</div>
+            <div class="card-title">
+              <span data-i18n="reasoning_title">🧭 深度推理过程剖析</span>
+            </div>
+            <div id="sim-reasoning-box" style="color:var(--muted);" data-i18n="reasoning_empty"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="matrix_title">🔥 博弈论收益矩阵</span>
+              <button id="btn-toggle-iesds-sim" class="btn sm primary" data-i18n="iesds_on">🧹 仅展示较优策略 (IESDS 开)</button>
+            </div>
+            <div id="sim-gt-summary" class="gt-summary-bar" style="display:none;"></div>
+            <div id="sim-heatmap-container" style="color:var(--muted);" data-i18n="matrix_empty"></div>
+            <div id="sim-pv-box" style="margin-top:10px;"></div>
             <div id="sim-audit-box" style="margin-top:10px;"></div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: Custom Visual Bilingual Team Builder -->
+    <!-- TAB 2 (LEVEL 1): Single Tactical Scenario Sandbox -->
+    <section id="tab-scenario" class="tab-panel">
+      <div class="toolbar">
+        <div>
+          <label data-i18n="lbl_sc_preset">经典残局预设:</label>
+          <select id="sc-preset-select" style="min-width:240px;"></select>
+        </div>
+        <div>
+          <label data-i18n="lbl_sc_load_my">导入己方阵容:</label>
+          <select id="sc-import-my-team" style="max-width:170px;"></select>
+          <button id="btn-sc-load-my" class="btn sm" data-i18n="btn_import_p1">导入P1</button>
+        </div>
+        <div>
+          <label data-i18n="lbl_sc_load_opp">导入对手阵容:</label>
+          <select id="sc-import-opp-team" style="max-width:170px;"></select>
+          <button id="btn-sc-load-opp" class="btn sm" data-i18n="btn_import_p2">导入P2</button>
+        </div>
+        <div>
+          <label data-i18n="lbl_format">规则赛制:</label>
+          <select id="sc-format"></select>
+        </div>
+        <div>
+          <label data-i18n="lbl_info_mode">信息透明:</label>
+          <select id="sc-ots">
+            <option value="true" data-i18n="opt_ots">OTS 公开配置</option>
+            <option value="false" data-i18n="opt_cts">CTS 天梯闭表</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_depth">前瞻深度:</label>
+          <select id="sc-depth">
+            <option value="2" selected data-i18n="opt_depth_2">2步 Max-Min 推演</option>
+            <option value="3" data-i18n="opt_depth_3">3步 深度博弈</option>
+            <option value="1" data-i18n="opt_depth_1">1步 极速评估</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_risk">风险偏好:</label>
+          <select id="sc-risk">
+            <option value="auto" data-i18n="opt_risk_auto">自适应</option>
+            <option value="protect_lead" data-i18n="opt_risk_lead">优势求稳</option>
+            <option value="balanced" data-i18n="opt_risk_bal">均势平衡</option>
+            <option value="comeback" data-i18n="opt_risk_come">劣势搏杀</option>
+          </select>
+        </div>
+        <button id="btn-sc-run" class="btn primary" data-i18n="btn_sc_run">🚀 执行多步博弈推理</button>
+        <button id="btn-sc-export" class="btn success" data-i18n="btn_sc_export">📄 导出场景 PDF/PNG</button>
+        <span id="sc-export-links" style="font-size:12px;"></span>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="sc_env_title">🎛️ 场景环境、场地计时器与深度状态空间自由配置</span>
+              <span id="sc-preset-desc" class="mon-meta"></span>
+            </div>
+            <div class="env-controls-grid">
+              <div><label class="mon-meta" data-i18n="lbl_turn">回合</label><input id="sc-turn" type="number" min="1" max="30" value="2" style="width:100%;" /></div>
+              <div>
+                <label class="mon-meta" data-i18n="lbl_weather_turns">天气 & 剩余回合</label>
+                <div style="display:flex;gap:4px;">
+                  <select id="sc-weather" style="flex:1;">
+                    <option value="none" data-i18n="opt_weather_none">无天气</option>
+                    <option value="sun" data-i18n="opt_weather_sun">晴朗</option>
+                    <option value="rain" data-i18n="opt_weather_rain">下雨</option>
+                    <option value="sand" data-i18n="opt_weather_sand">沙暴</option>
+                    <option value="snow" data-i18n="opt_weather_snow">下雪</option>
+                  </select>
+                  <input id="sc-weather-turns" type="number" min="1" max="8" value="4" style="width:46px;" />
+                </div>
+              </div>
+              <div>
+                <label class="mon-meta" data-i18n="lbl_terrain_turns">场地 & 剩余回合</label>
+                <div style="display:flex;gap:4px;">
+                  <select id="sc-terrain" style="flex:1;">
+                    <option value="none" data-i18n="opt_terrain_none">无场地</option>
+                    <option value="electric" data-i18n="opt_terrain_electric">电气场地</option>
+                    <option value="grassy" data-i18n="opt_terrain_grassy">青草场地</option>
+                    <option value="psychic" data-i18n="opt_terrain_psychic">精神场地</option>
+                    <option value="misty" data-i18n="opt_terrain_misty">薄雾场地</option>
+                  </select>
+                  <input id="sc-terrain-turns" type="number" min="1" max="8" value="4" style="width:46px;" />
+                </div>
+              </div>
+              <div class="env-checks">
+                <label><input type="checkbox" id="sc-tr" /> <span data-i18n="chk_tr">空间</span> <input id="sc-tr-turns" type="number" min="1" max="5" value="4" style="width:38px;padding:2px;" /></label>
+                <label><input type="checkbox" id="sc-my-tw" /> <span data-i18n="chk_my_tw">己顺风</span> <input id="sc-my-tw-turns" type="number" min="1" max="4" value="3" style="width:38px;padding:2px;" /></label>
+                <label><input type="checkbox" id="sc-opp-tw" /> <span data-i18n="chk_opp_tw">敌顺风</span> <input id="sc-opp-tw-turns" type="number" min="1" max="4" value="3" style="width:38px;padding:2px;" /></label>
+                <label><input type="checkbox" id="sc-my-ref" /> <span data-i18n="chk_my_ref">己反射壁</span></label>
+                <label><input type="checkbox" id="sc-my-ls" /> <span data-i18n="chk_my_ls">己光墙</span></label>
+                <label><input type="checkbox" id="sc-opp-ref" /> <span data-i18n="chk_opp_ref">敌反射壁</span></label>
+                <label><input type="checkbox" id="sc-opp-ls" /> <span data-i18n="chk_opp_ls">敌光墙</span></label>
+                <label><input type="checkbox" id="sc-my-tera-used" /> <span data-i18n="chk_my_tera">己已太晶</span></label>
+                <label><input type="checkbox" id="sc-opp-tera-used" /> <span data-i18n="chk_opp_tera">敌已太晶</span></label>
+              </div>
+            </div>
+            <div id="sc-mons-editor" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="sc_board_title">🖼️ 场景 2v2 战场与后备席实时预览</div>
+            <div id="sc-board-container" style="color:var(--muted);padding:12px;" data-i18n="sc_board_empty"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="sc_recs_title">🧠 单场景多步 Max-Min / RL 推荐决策</span>
+              <span id="sc-winprob-badge" class="pill">--%</span>
+            </div>
+            <div id="sc-recs-container" style="color:var(--muted);" data-i18n="sc_recs_empty"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="reasoning_title">🧭 深度推理过程剖析</span>
+            </div>
+            <div id="sc-reasoning-box" style="color:var(--muted);" data-i18n="reasoning_empty"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="matrix_title">🔥 博弈论收益矩阵</span>
+              <button id="btn-toggle-iesds-sc" class="btn sm primary" data-i18n="iesds_on">🧹 仅展示较优策略 (IESDS 开)</button>
+            </div>
+            <div id="sc-gt-summary" class="gt-summary-bar" style="display:none;"></div>
+            <div id="sc-heatmap-container" style="color:var(--muted);" data-i18n="sc_recs_empty"></div>
+            <div id="sc-pv-box" style="margin-top:10px;"></div>
+            <div id="sc-audit-box" style="margin-top:10px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3 (LEVEL 3): Format / Rule Environment Meta Explorer -->
+    <section id="tab-meta" class="tab-panel">
+      <div class="toolbar">
+        <div>
+          <label data-i18n="lbl_meta_fmt">目标规则环境:</label>
+          <select id="meta-format"></select>
+        </div>
+        <div>
+          <label data-i18n="lbl_info_mode">信息规则:</label>
+          <select id="meta-ots">
+            <option value="true" data-i18n="opt_ots">OTS 公开配置</option>
+            <option value="false" data-i18n="opt_cts">CTS 天梯闭表</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_meta_engine">仿真引擎:</label>
+          <select id="meta-agent">
+            <option value="heuristic" data-i18n="opt_heuristic">战术启发式</option>
+            <option value="rl" data-i18n="opt_rl">RL 策略网络 (PPO)</option>
+            <option value="rl_minimax" data-i18n="opt_rl_minimax">RL + Max-Min 多步博弈</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_meta_games">每对局数:</label>
+          <select id="meta-games">
+            <option value="1" selected data-i18n="opt_games_1">1 局/对 (快速)</option>
+            <option value="2" data-i18n="opt_games_2">2 局/对 (标准)</option>
+            <option value="4" data-i18n="opt_games_4">4 局/对 (高精度)</option>
+          </select>
+        </div>
+        <div>
+          <label data-i18n="lbl_meta_cand">破阵测试候选队:</label>
+          <select id="meta-candidate"></select>
+        </div>
+        <button id="btn-meta-run" class="btn primary" data-i18n="btn_meta_run">🌐 启动规则环境循环仿真与纳什均衡探索</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title" data-i18n="meta_pool_title">📚 参与环境仿真的队伍池</div>
+          <div id="meta-team-checkboxes" class="meta-checks-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-title" data-i18n="meta_rank_title">🏆 环境纳什均衡占比与 Elo 排名</div>
+          <div id="meta-summary-container" style="color:var(--muted);" data-i18n="meta_rank_empty"></div>
+        </div>
+      </div>
+
+      <div class="card" id="meta-matrix-card" style="display:none;">
+        <div class="card-title" data-i18n="meta_mat_title">📊 队伍两两对局胜率矩阵</div>
+        <div id="meta-matrix-container"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Complete Unified Pokédex, Moves, Items, Abilities, Type Chart, Formats & Teams Database Hub -->
+    <section id="tab-dex" class="tab-panel">
+      <div class="card" style="margin-bottom:10px;">
+        <div class="card-title">
+          <span data-i18n="dex_hub_title">📚 Gen 9 VGC 完整综合图鉴与本地 SQLite 数据库</span>
+          <span id="dex-db-stats" class="pill ok">...</span>
+        </div>
+        <div class="dex-subtabs">
+          <button class="dex-tab-btn active" data-dextab="pokemon" data-i18n="dex_tab_pokemon">🐉 宝可梦图鉴</button>
+          <button class="dex-tab-btn" data-dextab="moves" data-i18n="dex_tab_moves">⚔️ 招式技能图鉴</button>
+          <button class="dex-tab-btn" data-dextab="items" data-i18n="dex_tab_items">🎒 道具图鉴</button>
+          <button class="dex-tab-btn" data-dextab="abilities" data-i18n="dex_tab_abilities">✨ 特性图鉴</button>
+          <button class="dex-tab-btn" data-dextab="typechart" data-i18n="dex_tab_typechart">🔷 属性相性表</button>
+          <button class="dex-tab-btn" data-dextab="formats" data-i18n="dex_tab_formats">📜 官方规则库</button>
+          <button class="dex-tab-btn" data-dextab="teams" data-i18n="dex_tab_teams">🏆 多规则阵容库</button>
+          <button class="dex-tab-btn" data-dextab="sources" data-i18n="dex_tab_sources">🔗 外部数据生态</button>
+        </div>
+      </div>
+
+      <!-- Sub-tab 1: Pokédex -->
+      <div id="dex-panel-pokemon" class="dex-panel active">
+        <div class="toolbar">
+          <input id="dex-poke-q" data-i18n-placeholder="ph_dex_poke" style="width:270px;" />
+          <select id="dex-poke-type"></select>
+          <select id="dex-poke-gen">
+            <option value="0" data-i18n="opt_all_gens">全部世代</option>
+            <option value="9">Gen 9</option>
+            <option value="8">Gen 8</option>
+            <option value="7">Gen 7</option>
+            <option value="6">Gen 6</option>
+            <option value="5">Gen 5</option>
+            <option value="4">Gen 4</option>
+            <option value="3">Gen 3</option>
+            <option value="2">Gen 2</option>
+            <option value="1">Gen 1</option>
+          </select>
+          <select id="dex-poke-cat">
+            <option value="champions_md" data-i18n="opt_cat_champ_md">⚡ 宝可梦冠军 Reg M-D 可用 (371)</option>
+            <option value="champions_new_mega" data-i18n="opt_cat_champ_new_mega">🌟 宝可梦冠军 新超级进化 (49)</option>
+            <option value="mega" data-i18n="opt_cat_mega">🧬 全部超级进化 (97)</option>
+            <option value="champions_mb" data-i18n="opt_cat_champ_mb">🏆 宝可梦冠军 世锦赛 M-B (310)</option>
+            <option value="gen9_legal" selected data-i18n="opt_cat_gen9">Gen 9 朱紫可用宝可梦</option>
+            <option value="restricted" data-i18n="opt_cat_restricted">一级神</option>
+            <option value="paradox" data-i18n="opt_cat_paradox">悖论种</option>
+            <option value="sublegend" data-i18n="opt_cat_sublegend">二级神 / 四灾 / 熊师</option>
+            <option value="" data-i18n="opt_cat_all">全图鉴 (含超级进化与历史形态)</option>
+          </select>
+          <select id="dex-poke-sort">
+            <option value="bst" data-i18n="opt_sort_bst">按种族总和排序</option>
+            <option value="num" data-i18n="opt_sort_num">按全国图鉴编号排序</option>
+            <option value="spe" data-i18n="opt_sort_spe">按速度排序</option>
+            <option value="atk" data-i18n="opt_sort_atk">按攻击排序</option>
+            <option value="spa" data-i18n="opt_sort_spa">按特攻排序</option>
+            <option value="hp" data-i18n="opt_sort_hp">按体力排序</option>
+          </select>
+          <button id="btn-dex-poke-search" class="btn primary" data-i18n="btn_search">🔍 检索</button>
+          <div>
+            <label data-i18n="lbl_target_slot">加入配队槽位:</label>
+            <select id="dex-target-slot">
+              <option value="auto" data-i18n="opt_slot_auto">自动空位 / #6</option>
+              <option value="0">#1</option>
+              <option value="1">#2</option>
+              <option value="2">#3</option>
+              <option value="3">#4</option>
+              <option value="4">#5</option>
+              <option value="5">#6</option>
+            </select>
+          </div>
+          <span id="dex-poke-count" class="mon-meta"></span>
+        </div>
+        <div id="dex-poke-detail" class="card" style="display:none;"></div>
+        <div id="dex-poke-grid" class="dex-cards-grid"></div>
+      </div>
+
+      <!-- Sub-tab 2: Moves -->
+      <div id="dex-panel-moves" class="dex-panel">
+        <div class="toolbar">
+          <input id="dex-move-q" data-i18n-placeholder="ph_dex_move" style="width:280px;" />
+          <select id="dex-move-type"></select>
+          <select id="dex-move-cat">
+            <option value="" data-i18n="opt_all_cats">全部分类</option>
+            <option value="Physical" data-i18n="opt_cat_phys">物理</option>
+            <option value="Special" data-i18n="opt_cat_spec">特殊</option>
+            <option value="Status" data-i18n="opt_cat_stat">变化</option>
+          </select>
+          <select id="dex-move-tag">
+            <option value="" data-i18n="opt_all_tags">全部机制</option>
+            <option value="champions_changed" data-i18n="opt_tag_champ_changed">⚡ 宝可梦冠军平衡改动</option>
+            <option value="champions_legal" data-i18n="opt_tag_champ_legal">⚡ 宝可梦冠军可用招式</option>
+            <option value="vgc" data-i18n="opt_tag_vgc">VGC 高频常用</option>
+            <option value="spread" data-i18n="opt_tag_spread">范围技</option>
+            <option value="protect" data-i18n="opt_tag_protect">守住 / 防御类</option>
+            <option value="speed" data-i18n="opt_tag_speed">控速技</option>
+            <option value="priority" data-i18n="opt_tag_priority">先制技</option>
+          </select>
+          <button id="btn-dex-move-search" class="btn primary" data-i18n="btn_search">🔍 检索</button>
+          <span id="dex-move-count" class="mon-meta"></span>
+        </div>
+        <div class="card"><div id="dex-move-table" class="heatmap-scroll"></div></div>
+      </div>
+
+      <!-- Sub-tab 3: Items -->
+      <div id="dex-panel-items" class="dex-panel">
+        <div class="toolbar">
+          <input id="dex-item-q" data-i18n-placeholder="ph_dex_item" style="width:280px;" />
+          <select id="dex-item-cat">
+            <option value="" data-i18n="opt_all_cats">全部类别</option>
+            <option value="megastone" data-i18n="opt_item_mega">🧬 超级石 (Mega Stones)</option>
+            <option value="choice" data-i18n="opt_item_choice">讲究系列</option>
+            <option value="defensive" data-i18n="opt_item_def">耐久防守 / 功能</option>
+            <option value="offensive" data-i18n="opt_item_off">进攻增伤</option>
+            <option value="berry" data-i18n="opt_item_berry">树果</option>
+            <option value="other" data-i18n="opt_item_other">其他</option>
+          </select>
+          <label><input type="checkbox" id="dex-item-vgc" checked /> <span data-i18n="chk_vgc_items">仅看 VGC 常用道具</span></label>
+          <label><input type="checkbox" id="dex-item-champ" /> <span data-i18n="chk_champ_items">仅看宝可梦冠军可用</span></label>
+          <button id="btn-dex-item-search" class="btn primary" data-i18n="btn_search">🔍 检索</button>
+          <span id="dex-item-count" class="mon-meta"></span>
+        </div>
+        <div id="dex-item-grid" class="dex-small-grid"></div>
+      </div>
+
+      <!-- Sub-tab 4: Abilities -->
+      <div id="dex-panel-abilities" class="dex-panel">
+        <div class="toolbar">
+          <input id="dex-ab-q" data-i18n-placeholder="ph_dex_ab" style="width:280px;" />
+          <label><input type="checkbox" id="dex-ab-vgc" checked /> <span data-i18n="chk_vgc_ab">仅看高强度竞技特性</span></label>
+          <label><input type="checkbox" id="dex-ab-champ" /> <span data-i18n="chk_champ_ab">仅看宝可梦冠军新特性 (8)</span></label>
+          <button id="btn-dex-ab-search" class="btn primary" data-i18n="btn_search">🔍 检索</button>
+          <span id="dex-ab-count" class="mon-meta"></span>
+        </div>
+        <div id="dex-ab-grid" class="dex-small-grid"></div>
+      </div>
+
+      <!-- Sub-tab 5: 18x18 Type Chart -->
+      <div id="dex-panel-typechart" class="dex-panel">
+        <div class="card">
+          <div id="dex-typechart-box" class="heatmap-scroll"></div>
+        </div>
+      </div>
+
+      <!-- Sub-tab 6: Formats & Rulesets -->
+      <div id="dex-panel-formats" class="dex-panel">
+        <div id="dex-formats-grid" class="dex-cards-grid"></div>
+      </div>
+
+      <!-- Sub-tab 7: Sample Teams Database -->
+      <div id="dex-panel-teams" class="dex-panel">
+        <div class="toolbar">
+          <input id="dex-team-q" data-i18n-placeholder="ph_dex_team" style="width:280px;" />
+          <select id="dex-team-reg">
+            <option value="" data-i18n="opt_all_regs">全部赛制分级</option>
+            <option value="Champions Reg M-D" data-i18n="opt_reg_champ_md">⚡ 宝可梦冠军 Reg M-D</option>
+            <option value="Champions Reg M-B" data-i18n="opt_reg_champ_mb">🏆 宝可梦冠军 世锦赛 M-B</option>
+            <option value="Reg I">Reg I</option>
+            <option value="Reg G">Reg G / I</option>
+            <option value="Reg D">Reg D</option>
+            <option value="Reg C">Reg C</option>
+            <option value="Doubles OU">Doubles OU</option>
+            <option value="自定义" data-i18n="opt_reg_custom">用户自定义阵容</option>
+          </select>
+          <button id="btn-dex-team-search" class="btn primary" data-i18n="btn_filter_teams">🔍 筛选阵容</button>
+        </div>
+        <div id="dex-teams-grid" class="dex-cards-grid"></div>
+      </div>
+
+      <!-- Sub-tab 8: External Data Sources -->
+      <div id="dex-panel-sources" class="dex-panel">
+        <div class="card">
+          <div class="card-title" data-i18n="dex_sources_title">🔗 适配本系统的宝可梦对战数据库生态</div>
+          <div id="dex-sources-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Custom Visual Team Builder -->
     <section id="tab-builder" class="tab-panel">
       <div class="toolbar">
         <div>
-          <label>自定义队伍中文名:</label>
-          <input id="tb-name-zh" placeholder="例如: 我的密勒顿反空间队" style="width:185px;" />
+          <label data-i18n="lbl_tb_name_zh">队伍中文名:</label>
+          <input id="tb-name-zh" data-i18n-placeholder="ph_tb_name_zh" style="width:175px;" />
         </div>
         <div>
-          <label>英文名:</label>
-          <input id="tb-name-en" placeholder="e.g. Custom Miraidon" style="width:165px;" />
+          <label data-i18n="lbl_tb_name_en">队伍英文名:</label>
+          <input id="tb-name-en" data-i18n-placeholder="ph_tb_name_en" style="width:165px;" />
         </div>
         <div>
-          <label>校验规则:</label>
-          <select id="tb-format">
-            <option value="gen9vgc2025regi">Gen 9 VGC 2025 Reg I</option>
-            <option value="gen9vgc2024regg">Gen 9 VGC 2024 Reg G</option>
-          </select>
+          <label data-i18n="lbl_tb_format">校验规则:</label>
+          <select id="tb-format"></select>
         </div>
-        <button id="btn-tb-validate" class="btn amber">✅ Showdown 官方规则校验</button>
-        <button id="btn-tb-save" class="btn success">💾 保存阵容</button>
-        <button id="btn-tb-battle" class="btn primary">⚔️ 用当前阵容开战</button>
-        <button id="btn-tb-toggle-paste" class="btn">📋 导入/导出 Paste</button>
+        <button id="btn-tb-validate" class="btn amber" data-i18n="btn_tb_validate">✅ Showdown 官方规则校验</button>
+        <button id="btn-tb-save" class="btn success" data-i18n="btn_tb_save">💾 保存阵容</button>
+        <button id="btn-tb-battle" class="btn primary" data-i18n="btn_tb_battle">⚔️ 用当前阵容开战</button>
+        <button id="btn-tb-toggle-paste" class="btn" data-i18n="btn_tb_paste">📋 导入/导出文本</button>
       </div>
 
       <div id="tb-validate-banner" class="card" style="display:none;"></div>
 
       <div id="tb-paste-drawer" class="card" style="display:none;">
-        <div class="card-title">Showdown 文本格式（Paste）双向导入 / 导出</div>
-        <textarea id="tb-paste-text" rows="10" style="width:100%;font-family:Consolas,monospace;" placeholder="粘贴 Showdown 导出的 6 只宝可梦文本..."></textarea>
+        <div class="card-title" data-i18n="tb_paste_title">Showdown 队伍文本双向导入 / 导出</div>
+        <textarea id="tb-paste-text" rows="10" style="width:100%;font-family:Consolas,monospace;"></textarea>
         <div style="margin-top:8px;display:flex;gap:8px;">
-          <button id="btn-tb-import-paste" class="btn primary">⬇ 解析 Paste 到可视化卡片</button>
-          <button id="btn-tb-export-paste" class="btn">⬆ 从当前卡片生成 Paste</button>
+          <button id="btn-tb-import-paste" class="btn primary" data-i18n="btn_tb_import">⬇ 解析文本到可视化卡片</button>
+          <button id="btn-tb-export-paste" class="btn" data-i18n="btn_tb_export">⬆ 从当前卡片生成文本</button>
         </div>
       </div>
 
       <div class="tb-layout">
         <div class="card">
-          <div class="card-title">📚 队伍库 (内置 + 自定义)</div>
+          <div class="card-title" data-i18n="tb_lib_title">📚 队伍库 (内置 + 自定义)</div>
           <div id="tb-team-list"></div>
         </div>
         <div>
@@ -148,57 +562,80 @@
       </div>
     </section>
 
-    <!-- TAB 3: Live PlayShowdown In-Game Bridge -->
+    <!-- TAB 6: Live PlayShowdown In-Game Bridge -->
     <section id="tab-live" class="tab-panel">
       <div class="toolbar">
-        <span id="live-ws-status" class="pill">WebSocket: 连接中...</span>
-        <a href="/tools/showdown_live_advisor.user.js" target="_blank" class="btn primary">⬇ 获取 PlayShowdown 游戏内悬浮插件 (.user.js)</a>
-        <button id="btn-live-demo" class="btn amber">🧪 注入 Gen 9 VGC 实时协议流演示</button>
-        <button id="btn-live-toggle-manual" class="btn">📝 手动粘贴 Showdown 协议日志</button>
+        <span id="live-ws-status" class="pill">WebSocket: ...</span>
+        <a href="/tools/showdown_live_advisor.user.js" target="_blank" class="btn primary" data-i18n="btn_live_script">⬇ 获取 PlayShowdown 悬浮插件</a>
+        <button id="btn-live-demo" class="btn amber" data-i18n="btn_live_demo">🧪 注入 Gen 9 VGC 实时协议流演示</button>
+        <button id="btn-live-toggle-manual" class="btn" data-i18n="btn_live_manual">📝 手动粘贴 Showdown 协议日志</button>
       </div>
 
       <div id="live-manual-box" class="card" style="display:none;">
-        <div class="card-title">手动推送 PlayShowdown 房间协议流（支持 |poke| / |showteam| / |request| / |turn|）</div>
+        <div class="card-title" data-i18n="live_manual_title">手动推送 PlayShowdown 房间协议流</div>
         <div style="display:flex;gap:8px;margin-bottom:6px;">
           <input id="live-room-input" value="battle-gen9vgc2025regi-live1" style="width:260px;" />
           <input id="live-user-input" value="Player" style="width:140px;" />
-          <button id="btn-live-send" class="btn primary">实时解析并分析</button>
+          <button id="btn-live-send" class="btn primary" data-i18n="btn_live_send">实时解析并分析</button>
         </div>
-        <textarea id="live-raw-input" rows="6" style="width:100%;font-family:Consolas,monospace;" placeholder="粘贴 |request|{...} 或 Showdown 实时日志..."></textarea>
+        <textarea id="live-raw-input" rows="6" style="width:100%;font-family:Consolas,monospace;"></textarea>
       </div>
 
       <div class="grid-2">
         <div>
           <div class="card">
             <div class="card-title">
-              <span id="live-room-title">📡 实时监听 PlayShowdown 对局中...</span>
-              <span id="live-winprob-badge" class="pill">胜率 --%</span>
+              <span id="live-room-title" data-i18n="live_listen_title">📡 实时监听 PlayShowdown 对局中...</span>
+              <span id="live-winprob-badge" class="pill">--%</span>
             </div>
-            <div id="live-board-container" style="color:var(--muted);padding:16px;">
-              在浏览器安装油猴脚本 <a href="/tools/showdown_live_advisor.user.js" target="_blank" style="color:var(--cyan);">showdown_live_advisor.user.js</a> 后打开 PlayShowdown 对局，或在上方点击「注入 Gen 9 VGC 实时协议流演示」即可看到游戏内实时态势与 AI 决策分析。
-            </div>
+            <div id="live-board-container" style="color:var(--muted);padding:16px;" data-i18n="live_empty_hint"></div>
           </div>
         </div>
         <div>
           <div class="card">
-            <div class="card-title">🎯 游戏内实时 Top-5 推荐与可能结果热力图</div>
-            <div id="live-recs-container" style="color:var(--muted);">等待实时协议流...</div>
-            <div id="live-heatmap-container" style="margin-top:10px;"></div>
-            <div id="live-audit-box" style="margin-top:10px;"></div>
+            <div class="card-title">
+              <span data-i18n="live_recs_title">🎯 游戏内实时 Top 推荐与博弈矩阵</span>
+              <button id="btn-toggle-iesds-live" class="btn sm primary" data-i18n="iesds_on">🧹 仅展示较优策略 (IESDS 开)</button>
+            </div>
+            <div id="live-recs-container" style="color:var(--muted);" data-i18n="live_recs_empty"></div>
+            <div id="live-reasoning-box" style="margin-top:8px;"></div>
+            <div id="live-gt-summary" class="gt-summary-bar" style="display:none;margin-top:8px;"></div>
+            <div id="live-heatmap-container" style="margin-top:8px;"></div>
+            <div id="live-pv-box" style="margin-top:8px;"></div>
+            <div id="live-audit-box" style="margin-top:8px;"></div>
           </div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- Shared Bilingual Datalists populated dynamically from /api/catalog -->
-  <datalist id="dl-species"></datalist>
-  <datalist id="dl-items"></datalist>
-  <datalist id="dl-abilities"></datalist>
-  <datalist id="dl-moves"></datalist>
-  <datalist id="dl-types"></datalist>
-  <datalist id="dl-natures"></datalist>
+  <!-- Universal Searchable Showdown Catalog Picker Modal (Species / Move / Item / Ability) -->
+  <div id="species-picker-modal" class="modal-backdrop" style="display:none;">
+    <div class="modal-dialog">
+      <div class="card-title" style="margin-bottom:8px;">
+        <span id="picker-modal-title">🔄 选择</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button id="btn-picker-clear" class="btn sm" style="display:none;" data-i18n="btn_clear_slot">✖ 留空 / 清除</button>
+          <button id="btn-picker-close" class="btn sm" data-i18n="btn_close">✖ 关闭</button>
+        </div>
+      </div>
+      <div class="toolbar" style="margin-bottom:10px;">
+        <input id="picker-q" style="flex:1;min-width:210px;" />
+        <select id="picker-type" style="display:none;"></select>
+        <select id="picker-cat" style="display:none;"></select>
+        <label id="picker-extra-toggle-wrap" style="display:none;font-size:12px;align-items:center;gap:4px;">
+          <input type="checkbox" id="picker-extra-toggle" />
+          <span id="picker-extra-toggle-lbl"></span>
+        </label>
+        <button id="btn-picker-search" class="btn primary sm" data-i18n="btn_search">🔍 检索</button>
+      </div>
+      <div id="picker-count" class="mon-meta" style="margin-bottom:6px;"></div>
+      <div id="picker-grid" class="picker-grid"></div>
+    </div>
+  </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/i18n_ui.js?v=9"></script>
+  <script src="/static/showdown_sprites.js?v=9"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

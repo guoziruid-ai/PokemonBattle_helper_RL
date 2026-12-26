@@ -27,6 +27,7 @@ from poke_env.player.player import Player
 from vgc_rl.env.action_space import (
     compute_joint_mask_table,
     gimmick_group,
+    is_mega_action,
     is_switch_action,
     is_tera_action,
 )
@@ -90,6 +91,10 @@ class HeuristicVGCPlayer(Player):
         # Reward higher base stat total (naturally prioritizes Restricted Legendaries & strong cores)
         bst = sum((mon.base_stats or {}).values())
         score += bst / 250.0
+        # Reward Pokémon Champions Mega-Stone holders (+100 BST + upgraded ability upon Mega Evolution)
+        item_id = (mon.item or "").lower()
+        if item_id.endswith(("ite", "itex", "itey", "itez")) and item_id != "eviolite":
+            score += 0.55
 
         move_ids = {m.id for m in mon.moves.values()}
         if "fakeout" in move_ids:
@@ -191,6 +196,7 @@ class HeuristicVGCPlayer(Player):
 
         move_idx = (action - 7) % 20 // 5
         target_code = (action - 7) % 5 - 2
+        mega = is_mega_action(action)
         tera = is_tera_action(action)
 
         avail_ids = [m.id for m in battle.available_moves[pos]]
@@ -247,6 +253,8 @@ class HeuristicVGCPlayer(Player):
                 score = 0.3
             if tera:
                 score -= 0.7  # Rarely worth burning Tera on pure status move in heuristic
+            if mega:
+                score += 0.42  # In Pokémon Champions, Mega Evolution grants permanent +100 BST & Mega ability immediately
             return score
 
         # Damaging move scoring using official Gen 9 VGC damage & priority mechanics
@@ -320,12 +328,15 @@ class HeuristicVGCPlayer(Player):
         if get_move_effective_priority(move, active, battle) > 0 and score > 0.35:
             score += 0.25
 
-        # Strategic Terastallization bonus on strong high-impact attack
+        # Strategic Terastallization / Pokémon Champions Mega Evolution bonus
         if tera:
             if score >= 1.5 and active.current_hp_fraction >= 0.45:
                 score += 0.22
             else:
                 score -= 0.35
+        if mega:
+            # Mega Evolution immediately grants +100 BST and upgraded ability for the rest of the battle
+            score += 0.68 if active.current_hp_fraction >= 0.35 else 0.35
 
         return score
 

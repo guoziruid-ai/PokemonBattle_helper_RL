@@ -16,7 +16,7 @@ from poke_env.teambuilder import Teambuilder
 from vgc_rl.config import EnvConfig
 from vgc_rl.env.action_space import JointMaskTable, compute_joint_mask_table
 from vgc_rl.env.observation import OBS_DIM, VGCStateEncoder
-from vgc_rl.vgc_mechanics import VGC_BROUGHT_TEAM_SIZE
+from vgc_rl.vgc_mechanics import VGC_BROUGHT_TEAM_SIZE, get_revealed_opponent_mons
 
 
 class VGCDoublesEnv(DoublesEnv):
@@ -124,7 +124,7 @@ class VGCDoublesEnv(DoublesEnv):
             if mon.fainted:
                 current_value -= faint_w
 
-        opp_revealed = list(battle.opponent_team.values())
+        opp_revealed = get_revealed_opponent_mons(battle)
         for mon in opp_revealed[:VGC_BROUGHT_TEAM_SIZE]:
             current_value -= (0.0 if mon.fainted else float(mon.current_hp_fraction)) * hp_w
             if mon.fainted:

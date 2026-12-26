@@ -20,6 +20,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4, help="AdamW learning rate")
     parser.add_argument("--d-model", type=int, default=128, help="Transformer hidden dimension")
     parser.add_argument("--n-layers", type=int, default=2, help="Transformer encoder layers")
+    parser.add_argument("--cts-dropout", type=float, default=0.25, help="Probability of masking unrevealed opp OTS info per episode")
+    parser.add_argument("--belief-coef", type=float, default=0.20, help="CTDE auxiliary opponent-brought belief loss weight")
     parser.add_argument("--device", default="auto", help="auto | cuda | cpu")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", default=None, help="Optional checkpoint to resume from")
@@ -39,6 +41,8 @@ def main() -> None:
         seed=args.seed,
         learning_rate=args.lr,
         update_every_episodes=args.update_every,
+        cts_dropout_prob=args.cts_dropout,
+        belief_loss_coef=args.belief_coef,
         checkpoint_dir=str(Path(args.checkpoint_dir).resolve()),
     )
 

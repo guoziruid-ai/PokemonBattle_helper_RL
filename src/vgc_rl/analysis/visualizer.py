@@ -17,6 +17,8 @@ import numpy as np
 from matplotlib import font_manager
 from matplotlib.backends.backend_pdf import PdfPages
 
+from poke_env.data import GenData
+
 from vgc_rl.analysis.schema import (
     BattleAnalysisDocument,
     BoardSnapshot,
@@ -26,7 +28,7 @@ from vgc_rl.analysis.schema import (
     OutcomeBranch,
     PokemonSnapshot,
 )
-from vgc_rl.i18n import LangMode, format_pair, tr_species, tr_stat
+from vgc_rl.i18n import LangMode, format_pair, to_english_id, tr_species, tr_stat
 
 # Palette & Visual Theme
 BG_CANVAS = "#F8FAFC"
@@ -103,6 +105,42 @@ def configure_chinese_font() -> str:
     plt.rcParams["pdf.fonttype"] = 42
     plt.rcParams["ps.fonttype"] = 42
     return chosen
+
+
+_EMOJI_FALLBACK_MAP: dict[str, str] = {
+    "🎲": "[RNG]",
+    "🎯": "[Roll]",
+    "🔮": "[PV]",
+    "⚡": "[!]",
+    "⛔": "[X]",
+    "💀": "[KO]",
+    "⚖️": "[N]",
+    "⚖": "[N]",
+    "✦": "*",
+    "↳": "->",
+    "🛡️": "[Prot]",
+    "🛡": "[Prot]",
+    "⚠️": "[!]",
+    "⚠": "[!]",
+    "✋": "[FO]",
+    "✅": "[OK]",
+    "❌": "[MISS]",
+    "💥": "[CRIT]",
+    "✨": "[SEC]",
+    "🪙": "[TIE]",
+    "💤": "[ST]",
+    "🧊": "[FRZ]",
+    "😵": "[CONF]",
+}
+
+
+def _pdf_safe(text: str) -> str:
+    """Replace emoji glyphs unsupported by Microsoft YaHei with clean printable text for PDF/PNG."""
+    out = str(text or "")
+    for k, v in _EMOJI_FALLBACK_MAP.items():
+        if k in out:
+            out = out.replace(k, v)
+    return out
 
 
 def _t(zh: str, en: str, lang: LangMode) -> str:
@@ -270,6 +308,135 @@ def _draw_mon_slot(
     ax.text(x + 0.015, y + 0.115, meta_text[:62], fontsize=7.5, color=TEXT_MUTED, va="center")
 
 
+_GEN9_POKEDEX = GenData.from_gen(9).pokedex
+
+
+def _canonical_base_key(species_name: str) -> str:
+    """Resolve any species/form display string (e.g. 'Urshifu-Rapid-Strike' or 'Urshifu') to its VGC base key."""
+    if not species_name:
+        return ""
+    sid = to_english_id("species", species_name)
+    entry = _GEN9_POKEDEX.get(sid)
+    if entry:
+        base = entry.get("baseSpecies") or entry.get("name") or sid
+        return "".join(ch for ch in str(base).lower() if ch.isalnum())
+    return sid
+
+
+def _resolve_teampreview_panel_data(
+    doc: BattleAnalysisDocument,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]], int]:
+    """Build clean role-sorted (role, species_en, species_zh) rows for P1 and P2 (strictly <=4 active/side).
+
+    Also self-heals legacy JSON traces where OTS showteam accidentally populated 5-6 entries in
+    ``p2_revealed`` or left masked preview names like 'Urshifu' instead of 'Urshifu-Rapid-Strike'.
+    """
+    # --- P1 rows: Lead (2) -> Back (2) -> Out (2) ---
+    p1_roster_en = list(doc.p1_meta.roster)
+    p1_roster_zh = list(doc.p1_meta.roster_zh or [tr_species(s, "zh") for s in p1_roster_en])
+    p1_lead_keys = {_canonical_base_key(s) for s in doc.result.p1_brought[:2]}
+    p1_brought_keys = {_canonical_base_key(s) for s in doc.result.p1_brought[:4]}
+
+    p1_leads_rows: list[tuple[str, str, str]] = []
+    p1_back_rows: list[tuple[str, str, str]] = []
+    p1_out_rows: list[tuple[str, str, str]] = []
+    for idx, sp_en in enumerate(p1_roster_en[:6]):
+        sp_zh = p1_roster_zh[idx] if idx < len(p1_roster_zh) else tr_species(sp_en, "zh")
+        key = _canonical_base_key(sp_en)
+        if key in p1_lead_keys:
+            p1_leads_rows.append(("lead", sp_en, sp_zh))
+        elif key in p1_brought_keys:
+            p1_back_rows.append(("back", sp_en, sp_zh))
+        else:
+            p1_out_rows.append(("out", sp_en, sp_zh))
+    p1_rows = (p1_leads_rows + p1_back_rows + p1_out_rows)[:6]
+
+    # --- P2 rows: Lead (<=2) -> Back (<=2) -> Unseen (remaining) ---
+    # Reconstruct actual field appearances from decision snapshots for exact Leads vs Back
+    # and to heal any legacy v1.1 traces where OTS leaked all 6 mons into p2_revealed.
+    seen_leads_order: list[str] = []
+    seen_all_order: list[str] = []
+    upgraded_name_by_key: dict[str, tuple[str, str]] = {}
+
+    def _register_name(sp_en: str, sp_zh: str = "") -> str:
+        key = _canonical_base_key(sp_en)
+        if not key:
+            return ""
+        zh_val = sp_zh or tr_species(sp_en, "zh")
+        prev = upgraded_name_by_key.get(key)
+        # Prefer more specific form names (e.g. 'Urshifu-Rapid-Strike' over masked 'Urshifu')
+        if prev is None or len(sp_en) > len(prev[0]):
+            upgraded_name_by_key[key] = (sp_en, zh_val)
+        return key
+
+    for dec in doc.decisions:
+        snaps = [dec.board_before]
+        if dec.actual_outcome is not None:
+            snaps.append(dec.actual_outcome.board_after)
+        for snap in snaps:
+            for mon in snap.opp_team:
+                _register_name(mon.species, mon.species_zh)
+            if snap.teampreview:
+                continue
+            for act in snap.opp_active:
+                if act is None:
+                    continue
+                key = _register_name(act.species, act.species_zh)
+                if key and key not in seen_all_order and len(seen_all_order) < 4:
+                    seen_all_order.append(key)
+                if snap.turn == 1 and key and key not in seen_leads_order and len(seen_leads_order) < 2:
+                    seen_leads_order.append(key)
+            for mon in snap.opp_team:
+                if mon.fainted:
+                    key = _register_name(mon.species, mon.species_zh)
+                    if key and key not in seen_all_order and len(seen_all_order) < 4:
+                        seen_all_order.append(key)
+
+    # Prefer explicit p2_leads / p2_revealed if valid (<=4), otherwise use reconstructed timeline
+    explicit_leads = [_canonical_base_key(s) for s in doc.result.p2_leads if _canonical_base_key(s)]
+    explicit_rev = [_canonical_base_key(s) for s in doc.result.p2_revealed if _canonical_base_key(s)]
+    for s in doc.result.p2_revealed:
+        _register_name(s)
+
+    if seen_all_order and (len(explicit_rev) > 4 or not explicit_leads):
+        p2_lead_keys = set(seen_leads_order[:2] if seen_leads_order else seen_all_order[:2])
+        p2_seen_keys = set(seen_all_order[:4])
+    else:
+        p2_lead_keys = set(explicit_leads[:2])
+        p2_seen_keys = set(explicit_rev[:4]) | p2_lead_keys
+        if not p2_lead_keys and seen_leads_order:
+            p2_lead_keys = set(seen_leads_order[:2])
+
+    p2_roster_en = list(doc.p2_meta.roster)
+    p2_roster_zh = list(doc.p2_meta.roster_zh or [tr_species(s, "zh") for s in p2_roster_en])
+
+    p2_leads_rows: list[tuple[str, str, str]] = []
+    p2_back_rows: list[tuple[str, str, str]] = []
+    p2_out_rows: list[tuple[str, str, str]] = []
+    seen_roster_keys: set[str] = set()
+
+    for idx, sp_en in enumerate(p2_roster_en[:6]):
+        sp_zh = p2_roster_zh[idx] if idx < len(p2_roster_zh) else tr_species(sp_en, "zh")
+        key = _canonical_base_key(sp_en)
+        if key in seen_roster_keys:
+            continue
+        seen_roster_keys.add(key)
+        # Upgrade masked preview name (e.g. 'Urshifu' -> 'Urshifu-Rapid-Strike') when true form is known
+        if key in upgraded_name_by_key and len(upgraded_name_by_key[key][0]) > len(sp_en):
+            sp_en, sp_zh = upgraded_name_by_key[key]
+        if key in p2_lead_keys:
+            p2_leads_rows.append(("lead", sp_en, sp_zh))
+        elif key in p2_seen_keys:
+            role_tag = "back" if p2_lead_keys else "seen"
+            p2_back_rows.append((role_tag, sp_en, sp_zh))
+        else:
+            p2_out_rows.append(("out", sp_en, sp_zh))
+
+    p2_rows = (p2_leads_rows + p2_back_rows + p2_out_rows)[:6]
+    p2_seen_count = len(p2_leads_rows) + len(p2_back_rows)
+    return p1_rows, p2_rows, p2_seen_count
+
+
 def _render_overview_page(doc: BattleAnalysisDocument, lang: LangMode) -> plt.Figure:
     fig = plt.figure(figsize=(16, 10.5), facecolor=BG_CANVAS)
     gs = gridspec.GridSpec(
@@ -311,12 +478,21 @@ def _render_overview_page(doc: BattleAnalysisDocument, lang: LangMode) -> plt.Fi
     p1_tn = p1_tn or doc.p1_meta.team_name
     p2_tn = p2_tn or doc.p2_meta.team_name
     ax_hdr.text(0.02, 0.42, f"P1: {p1_tn[:30]}  VS  P2: {p2_tn[:30]}", fontsize=8.8, color="#E2E8F0", va="center")
-    sub_meta = (
-        f"Turns: {doc.result.total_turns}   |   Decisions: {len(doc.decisions)}   |   Time: {doc.timestamp}"
-        if lang == "en"
-        else f"总回合: {doc.result.total_turns}   |   决策步数: {len(doc.decisions)}   |   时间: {doc.timestamp}"
+
+    # Aggregate battle-wide RNG & Game-Theory telemetry for overview banner
+    tot_rng_events = sum(len(r.actual_outcome.rng_events_zh) for r in doc.decisions if r.actual_outcome)
+    tot_iesds_pruned = sum(
+        len((r.game_theory or {}).get("eliminated_rows", [])) + len((r.game_theory or {}).get("eliminated_cols", []))
+        for r in doc.decisions
     )
-    ax_hdr.text(0.02, 0.18, sub_meta, fontsize=8.3, color="#94A3B8", va="center")
+    gt_vals = [float(r.game_theory["game_value"]) for r in doc.decisions if r.game_theory and "game_value" in r.game_theory]
+    avg_gt_str = f"{np.mean(gt_vals):+.2f}" if gt_vals else "--"
+    sub_meta = (
+        f"Turns: {doc.result.total_turns} | Steps: {len(doc.decisions)} | Avg Nash v*: {avg_gt_str} | IESDS Pruned: {tot_iesds_pruned} | RNG Events: {tot_rng_events} | {doc.timestamp}"
+        if lang == "en"
+        else f"总回合: {doc.result.total_turns} | 决策步: {len(doc.decisions)} | 均值Nash v*: {avg_gt_str} | IESDS剪枝: {tot_iesds_pruned} | 记录RNG事件: {tot_rng_events} | {doc.timestamp}"
+    )
+    ax_hdr.text(0.02, 0.18, sub_meta, fontsize=7.9, color="#94A3B8", va="center")
 
     kpis = [
         (_t("比赛结果", "Result", lang), winner_label, winner_color),
@@ -446,70 +622,113 @@ def _render_overview_page(doc: BattleAnalysisDocument, lang: LangMode) -> plt.Fi
     ax_tp.set_ylim(0, 1)
     ax_tp.axis("off")
     _draw_card(ax_tp, 0.0, 0.0, 1.0, 1.0, facecolor=BG_CARD, edgecolor=BORDER_COLOR, lw=1.0, radius=0.02)
-    ax_tp.text(0.03, 0.91, _t("6选4 选出复盘与双方阵容对照", "6-Pick-4 Team Preview & Roster Summary", lang), fontsize=10.5, fontweight="bold", color=TEXT_PRIMARY)
+    ax_tp.text(
+        0.03,
+        0.92,
+        _t("6选4 选出复盘与双方阵容对照 (按首发 / 后排 / 未出场排序)", "6-Pick-4 Team Preview & Roster Summary (Sorted by Role)", lang),
+        fontsize=9.8,
+        fontweight="bold",
+        color=TEXT_PRIMARY,
+    )
 
-    brought_set = set(doc.result.p1_brought)
-    leads_set = set(doc.result.p1_brought[:2])
-    opp_rev_set = set(doc.result.p2_revealed)
+    p1_rows, p2_rows, p2_seen_count = _resolve_teampreview_panel_data(doc)
+    p1_brought_cnt = sum(1 for r, _, _ in p1_rows if r in {"lead", "back"})
 
-    ax_tp.text(0.03, 0.80, _t("己方阵容 (P1)", "Own Roster (P1)", lang), fontsize=9, fontweight="bold", color=BLUE_PRIMARY)
-    ax_tp.text(0.52, 0.80, _t("对手阵容 (P2)", "Opponent Roster (P2)", lang), fontsize=9, fontweight="bold", color=RED_OPP)
+    ax_tp.text(
+        0.03,
+        0.815,
+        _t(f"己方阵容 (P1 · {p1_brought_cnt}/4出战)", f"Own Roster (P1 · {p1_brought_cnt}/4)", lang),
+        fontsize=8.8,
+        fontweight="bold",
+        color=BLUE_PRIMARY,
+    )
+    p2_hdr_zh = f"对手阵容 (P2 · 已现{p2_seen_count}/4)" if p2_seen_count == 4 else f"对手阵容 (P2 · 已现{p2_seen_count}/4, {max(0, 4 - p2_seen_count)}未现)"
+    p2_hdr_en = f"Opp Roster (P2 · {p2_seen_count}/4 Seen)"
+    ax_tp.text(
+        0.52,
+        0.815,
+        _t(p2_hdr_zh, p2_hdr_en, lang),
+        fontsize=8.8,
+        fontweight="bold",
+        color=RED_OPP,
+    )
 
-    p1_zh_list = doc.p1_meta.roster_zh or [tr_species(s, "zh") for s in doc.p1_meta.roster]
-    p2_zh_list = doc.p2_meta.roster_zh or [tr_species(s, "zh") for s in doc.p2_meta.roster]
+    # Subtle separator between the 4 brought slots (rows 0..3) and the 2 bench/unseen slots (rows 4..5)
+    sep_y = 0.70 - 3.5 * 0.114
+    ax_tp.plot([0.03, 0.475], [sep_y, sep_y], color="#E2E8F0", linestyle="--", linewidth=0.9)
+    ax_tp.plot([0.52, 0.965], [sep_y, sep_y], color="#E2E8F0", linestyle="--", linewidth=0.9)
 
     for idx in range(6):
-        ry = 0.69 - idx * 0.115
-        if idx < len(doc.p1_meta.roster):
-            sp_en = doc.p1_meta.roster[idx]
-            sp_zh = p1_zh_list[idx] if idx < len(p1_zh_list) else sp_en
+        ry = 0.70 - idx * 0.114
+        if idx < len(p1_rows):
+            role1, sp_en, sp_zh = p1_rows[idx]
             sp_disp = format_pair(sp_zh, sp_en, lang)
-            if sp_en in leads_set:
-                badge, col = _t("首发", "LEAD", lang), "#2563EB"
-            elif sp_en in brought_set:
-                badge, col = _t("后排", "BACK", lang), "#0D9488"
+            if role1 == "lead":
+                badge, col, txt_col = _t("首发", "LEAD", lang), "#2563EB", TEXT_PRIMARY
+            elif role1 == "back":
+                badge, col, txt_col = _t("后排", "BACK", lang), "#0D9488", TEXT_PRIMARY
             else:
-                badge, col = _t("未选", "OUT", lang), "#94A3B8"
-            _draw_card(ax_tp, 0.03, ry - 0.04, 0.088, 0.08, facecolor=col, edgecolor="none", radius=0.01)
+                badge, col, txt_col = _t("未选", "OUT", lang), "#94A3B8", TEXT_MUTED
+            _draw_card(ax_tp, 0.03, ry - 0.038, 0.088, 0.076, facecolor=col, edgecolor="none", radius=0.01)
             ax_tp.text(0.074, ry, badge, fontsize=7.2, color="#FFFFFF", ha="center", va="center", fontweight="bold")
-            ax_tp.text(0.132, ry, sp_disp[:25], fontsize=8.0 if lang == "bilingual" else 8.6, color=TEXT_PRIMARY, va="center")
+            ax_tp.text(
+                0.132,
+                ry,
+                sp_disp[:25],
+                fontsize=7.9 if lang == "bilingual" else 8.5,
+                fontweight="bold" if role1 == "lead" else "normal",
+                color=txt_col,
+                va="center",
+            )
 
-        if idx < len(doc.p2_meta.roster):
-            sp2_en = doc.p2_meta.roster[idx]
-            sp2_zh = p2_zh_list[idx] if idx < len(p2_zh_list) else sp2_en
+        if idx < len(p2_rows):
+            role2, sp2_en, sp2_zh = p2_rows[idx]
             sp2_disp = format_pair(sp2_zh, sp2_en, lang)
-            if sp2_en in opp_rev_set:
-                badge2, col2 = _t("登场", "SEEN", lang), "#DC2626"
+            if role2 == "lead":
+                badge2, col2, txt_col2 = _t("首发", "LEAD", lang), "#DC2626", TEXT_PRIMARY
+            elif role2 == "back":
+                badge2, col2, txt_col2 = _t("后排", "BACK", lang), "#EA580C", TEXT_PRIMARY
+            elif role2 == "seen":
+                badge2, col2, txt_col2 = _t("登场", "SEEN", lang), "#DC2626", TEXT_PRIMARY
             else:
-                badge2, col2 = _t("未见", "NONE", lang), "#94A3B8"
-            _draw_card(ax_tp, 0.52, ry - 0.04, 0.088, 0.08, facecolor=col2, edgecolor="none", radius=0.01)
+                badge2, col2, txt_col2 = _t("未见", "NONE", lang), "#94A3B8", TEXT_MUTED
+            _draw_card(ax_tp, 0.52, ry - 0.038, 0.088, 0.076, facecolor=col2, edgecolor="none", radius=0.01)
             ax_tp.text(0.564, ry, badge2, fontsize=7.2, color="#FFFFFF", ha="center", va="center", fontweight="bold")
-            ax_tp.text(0.622, ry, sp2_disp[:25], fontsize=8.0 if lang == "bilingual" else 8.6, color=TEXT_PRIMARY, va="center")
+            ax_tp.text(
+                0.622,
+                ry,
+                sp2_disp[:25],
+                fontsize=7.9 if lang == "bilingual" else 8.5,
+                fontweight="bold" if role2 == "lead" else "normal",
+                color=txt_col2,
+                va="center",
+            )
 
     return fig
 
 
 def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang: LangMode) -> plt.Figure:
-    fig = plt.figure(figsize=(16, 10.5), facecolor=BG_CANVAS)
+    fig = plt.figure(figsize=(16, 11.4), facecolor=BG_CANVAS)
     gs_outer = gridspec.GridSpec(
         4,
         1,
-        height_ratios=[0.62, 1.55, 2.55, 1.48],
-        hspace=0.34,
+        height_ratios=[0.60, 1.68, 2.42, 2.05],
+        hspace=0.32,
         left=0.04,
         right=0.965,
-        top=0.955,
-        bottom=0.045,
+        top=0.96,
+        bottom=0.04,
     )
     gs_mid = gridspec.GridSpecFromSubplotSpec(
-        1, 2, subplot_spec=gs_outer[2], width_ratios=[1.15, 1.05], wspace=0.22
+        1, 2, subplot_spec=gs_outer[2], width_ratios=[1.12, 1.08], wspace=0.22
     )
     gs_bot = gridspec.GridSpecFromSubplotSpec(
-        1, 2, subplot_spec=gs_outer[3], width_ratios=[1.0, 1.05], wspace=0.08
+        1, 2, subplot_spec=gs_outer[3], width_ratios=[1.0, 1.08], wspace=0.08
     )
 
     tag = rec.audit.tag if rec.audit else "Good"
     tag_col = TAG_COLORS.get(tag, BLUE_PRIMARY)
+    gt = rec.game_theory or {}
 
     # --- Row 0: Decision Page Header ---
     ax_hdr = fig.add_subplot(gs_outer[0])
@@ -519,23 +738,34 @@ def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang
     _draw_card(ax_hdr, 0.0, 0.0, 1.0, 1.0, facecolor=BG_HEADER, edgecolor="none", radius=0.02)
 
     phase_txt = PHASE_LABELS.get(rec.phase, {}).get(lang, rec.phase)
-    ax_hdr.text(0.02, 0.64, f"Step #{rec.step_index + 1}  ·  Turn {rec.turn} ({phase_txt})", fontsize=13.0, fontweight="bold", color="#FFFFFF", va="center")
+    depth_lbl = f" · {gt.get('lookahead_depth', 1)}-Ply MaxMin" if gt else ""
+    ax_hdr.text(
+        0.02,
+        0.66,
+        f"Step #{rec.step_index + 1}  ·  Turn {rec.turn} ({phase_txt}){depth_lbl}",
+        fontsize=12.6,
+        fontweight="bold",
+        color="#FFFFFF",
+        va="center",
+    )
 
     chosen_desc = (
         rec.chosen_description_en
         if lang == "en"
         else (rec.chosen_description_zh if lang == "zh" else rec.chosen_description)
     ) or rec.chosen_description
+    v_sigma_str = f"±{rec.value_std:.2f}" if rec.value_std > 1e-4 else ""
+    regime_zh = {"Protect Lead": "优势求稳", "Comeback": "劣势搏杀", "Balanced": "均势平衡"}.get(rec.risk_regime, rec.risk_regime)
     hdr_sub = (
-        f"Action: {chosen_desc[:78]}  |  P={rec.chosen_prob*100:.1f}%  |  V={rec.value_before:+.2f} ({rec.win_prob_before*100:.1f}%)  |  H={rec.joint_entropy:.2f}"
+        f"Action: {chosen_desc[:62]} | P={rec.chosen_prob*100:.1f}% | V={rec.value_before:+.2f}{v_sigma_str} ({rec.win_prob_before*100:.1f}%) | {rec.risk_regime} | H={rec.joint_entropy:.2f}"
         if lang == "en"
-        else f"实际决策: {chosen_desc[:72]}  |  概率: {rec.chosen_prob*100:.1f}%  |  V={rec.value_before:+.2f} (胜率 {rec.win_prob_before*100:.1f}%)  |  熵 H={rec.joint_entropy:.2f}"
+        else f"实际决策: {chosen_desc[:54]} | 概率 {rec.chosen_prob*100:.1f}% | V={rec.value_before:+.2f}{v_sigma_str} (胜率 {rec.win_prob_before*100:.1f}%) | {regime_zh} | 熵 H={rec.joint_entropy:.2f}"
     )
-    ax_hdr.text(0.02, 0.22, hdr_sub, fontsize=8.4, color="#CBD5E1", va="center")
+    ax_hdr.text(0.02, 0.22, hdr_sub, fontsize=8.1, color="#CBD5E1", va="center")
     _draw_card(ax_hdr, 0.80, 0.16, 0.185, 0.68, facecolor=tag_col, edgecolor="#FFFFFF", lw=1.0, radius=0.015)
-    ax_hdr.text(0.892, 0.50, _tag_label(tag, lang), fontsize=9.3, fontweight="bold", color="#FFFFFF", ha="center", va="center")
+    ax_hdr.text(0.892, 0.50, _tag_label(tag, lang), fontsize=9.2, fontweight="bold", color="#FFFFFF", ha="center", va="center")
 
-    # --- Row 1: 2v2 Visual Board Snapshot (or 6v6 Teampreview Panel) ---
+    # --- Row 1: 2v2 Visual Board Snapshot + Bench Strip (or 6v6 Teampreview Panel) ---
     ax_board = fig.add_subplot(gs_outer[1])
     ax_board.set_xlim(0, 1)
     ax_board.set_ylim(0, 1)
@@ -565,11 +795,11 @@ def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang
             ax_board.text(mx, my, f"{i+1}. {nm[:22]}{tera_s[:14]}", fontsize=7.9, color=TEXT_PRIMARY)
             ax_board.text(mx + 0.01, my - 0.10, f"{_t('招式', 'Moves', lang)}: {', '.join(mvs) if mvs else _t('未知', 'Unknown', lang)}"[:34], fontsize=7.1, color=TEXT_MUTED)
     else:
-        _draw_mon_slot(ax_board, snap.my_active[0], 0.00, 0.52, 0.37, 0.44, accent=BLUE_PRIMARY, slot_title=_t("己方左位", "Ally Left", lang), lang=lang)
-        _draw_mon_slot(ax_board, snap.my_active[1], 0.00, 0.04, 0.37, 0.44, accent=BLUE_PRIMARY, slot_title=_t("己方右位", "Ally Right", lang), lang=lang)
+        _draw_mon_slot(ax_board, snap.my_active[0], 0.00, 0.56, 0.37, 0.41, accent=BLUE_PRIMARY, slot_title=_t("己方左位", "Ally Left", lang), lang=lang)
+        _draw_mon_slot(ax_board, snap.my_active[1], 0.00, 0.13, 0.37, 0.41, accent=BLUE_PRIMARY, slot_title=_t("己方右位", "Ally Right", lang), lang=lang)
 
-        _draw_card(ax_board, 0.385, 0.04, 0.23, 0.92, facecolor="#FFFFFF", edgecolor=BORDER_COLOR, lw=1.0, radius=0.018)
-        ax_board.text(0.50, 0.87, _t("场上环境与资源", "Field & Resources", lang), ha="center", va="center", fontsize=9.3, fontweight="bold", color=TEXT_PRIMARY)
+        _draw_card(ax_board, 0.385, 0.13, 0.23, 0.84, facecolor="#FFFFFF", edgecolor=BORDER_COLOR, lw=1.0, radius=0.018)
+        ax_board.text(0.50, 0.89, _t("场上环境与资源", "Field & Resources", lang), ha="center", va="center", fontsize=9.1, fontweight="bold", color=TEXT_PRIMARY)
         if lang == "en":
             env_lines = [
                 f"Alive: P1 {snap.my_alive_count}/4  vs  P2 {snap.opp_alive_estimate}/4",
@@ -589,25 +819,52 @@ def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang
                 f"对手侧场: {_join_env_items(snap.opp_side_conditions_zh, snap.opp_side_conditions, lang)}",
             ]
         for li, line in enumerate(env_lines):
-            ax_board.text(0.50, 0.71 - li * 0.115, line[:34], ha="center", va="center", fontsize=7.8, color=TEXT_MUTED)
+            ax_board.text(0.50, 0.74 - li * 0.108, line[:35], ha="center", va="center", fontsize=7.6, color=TEXT_MUTED)
 
-        _draw_mon_slot(ax_board, snap.opp_active[0], 0.63, 0.52, 0.37, 0.44, accent=RED_OPP, slot_title=_t("对手左位", "Opp Left", lang), lang=lang)
-        _draw_mon_slot(ax_board, snap.opp_active[1], 0.63, 0.04, 0.37, 0.44, accent=RED_OPP, slot_title=_t("对手右位", "Opp Right", lang), lang=lang)
+        _draw_mon_slot(ax_board, snap.opp_active[0], 0.63, 0.56, 0.37, 0.41, accent=RED_OPP, slot_title=_t("对手左位", "Opp Left", lang), lang=lang)
+        _draw_mon_slot(ax_board, snap.opp_active[1], 0.63, 0.13, 0.37, 0.41, accent=RED_OPP, slot_title=_t("对手右位", "Opp Right", lang), lang=lang)
 
-    # --- Row 2 Left: Top-K Candidates (guaranteeing chosen & best-EV alternative) ---
+        # Compact Bench State Strip (P1 Bench & P2 Bench)
+        my_act_keys = {(m.base_species or m.species).lower() for m in snap.my_active if m is not None}
+        opp_act_keys = {(m.base_species or m.species).lower() for m in snap.opp_active if m is not None}
+        my_bench = [m for i, m in enumerate(snap.my_team) if (m.selected_in_teampreview or i < 4) and (m.base_species or m.species).lower() not in my_act_keys][:2]
+        opp_bench = [m for m in snap.opp_team if (m.base_species or m.species).lower() not in opp_act_keys][:3]
+
+        def _fmt_bench(mons: list[PokemonSnapshot], is_opp: bool) -> str:
+            parts = []
+            for m in mons:
+                nm = _mon_name(m, "en" if lang == "en" else "zh")
+                if m.fainted:
+                    st = _t("濒死", "FNT", lang)
+                elif is_opp and not m.revealed:
+                    st = _t("未现", "Hidden", lang)
+                else:
+                    st = f"{int(round(m.hp_fraction * 100))}%"
+                    if m.status or m.status_zh:
+                        st += f"/{(m.status if lang == 'en' else (m.status_zh or m.status))}"
+                parts.append(f"{nm}({st})")
+            return "  ·  ".join(parts) if parts else _t("无", "None", lang)
+
+        _draw_card(ax_board, 0.00, 0.00, 0.49, 0.105, facecolor="#EFF6FF", edgecolor="#BFDBFE", lw=0.8, radius=0.01)
+        ax_board.text(0.012, 0.052, f"{_t('己方后备', 'P1 Bench', lang)}: {_fmt_bench(my_bench, False)}"[:68], fontsize=7.5, color=BLUE_PRIMARY, va="center", fontweight="bold")
+        _draw_card(ax_board, 0.51, 0.00, 0.49, 0.105, facecolor="#FEF2F2", edgecolor="#FECACA", lw=0.8, radius=0.01)
+        ax_board.text(0.522, 0.052, f"{_t('对手后备/未现', 'P2 Bench', lang)}: {_fmt_bench(opp_bench, True)}"[:68], fontsize=7.5, color=RED_OPP, va="center", fontweight="bold")
+
+    # --- Row 2 Left: Top-K Candidates (RL Prob vs EV / Nash Max-Min / IESDS) ---
     ax_cand = fig.add_subplot(gs_mid[0])
     pos_c = ax_cand.get_position()
     ax_cand.set_position([pos_c.x0 + 0.145, pos_c.y0, pos_c.width - 0.155, pos_c.height])
     ax_cand.set_facecolor(BG_CARD)
 
     best_ev_cand = max(rec.candidates, key=lambda c: c.expected_outcome_score) if rec.candidates else None
+    best_nash_cand = max(rec.candidates, key=lambda c: c.nash_prob) if (rec.candidates and any(c.nash_prob > 0 for c in rec.candidates)) else None
     chosen_cand = next((c for c in rec.candidates if c.is_chosen), None)
     cands = list(rec.candidates[:5])
-    for must_c in (chosen_cand, best_ev_cand):
+    for must_c in (chosen_cand, best_nash_cand, best_ev_cand):
         if must_c is not None and must_c not in cands:
             if len(cands) >= 5:
                 for rep_idx in range(len(cands) - 1, -1, -1):
-                    if cands[rep_idx] is not chosen_cand and cands[rep_idx] is not best_ev_cand:
+                    if cands[rep_idx] not in (chosen_cand, best_nash_cand, best_ev_cand):
                         cands[rep_idx] = must_c
                         break
             else:
@@ -618,82 +875,109 @@ def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang
     colors = [
         BLUE_PRIMARY
         if c.is_chosen
-        else ("#16A34A" if (best_ev_cand is not None and c is best_ev_cand) else "#94A3B8")
+        else ("#7C3AED" if (best_nash_cand is not None and c is best_nash_cand) else ("#16A34A" if (best_ev_cand is not None and c is best_ev_cand) else ("#CBD5E1" if c.is_dominated else "#94A3B8")))
         for c in cands
     ]
     labels = []
     for i, c in enumerate(cands, start=1):
-        prefix = f"★ #{i} " if c.is_chosen else (f"◆ #{i} " if (best_ev_cand is not None and c is best_ev_cand) else f"#{i} ")
+        prefix = f"★ #{i} " if c.is_chosen else (f"[N] #{i} " if (best_nash_cand is not None and c is best_nash_cand) else (f"◆ #{i} " if (best_ev_cand is not None and c is best_ev_cand) else f"#{i} "))
+        dom_s = _t(" [劣势]", " [Dom]", lang) if c.is_dominated else ""
         short_txt = _cand_short(c, lang)
         parts = short_txt.split(" | ")
         if len(parts) == 2:
-            labels.append(f"{prefix}{parts[0][:22]}\n    {parts[1][:22]}")
+            labels.append(f"{prefix}{parts[0][:20]}\n    {parts[1][:20]}{dom_s}")
         else:
-            labels.append(f"{prefix}{short_txt[:24]}")
+            labels.append(f"{prefix}{short_txt[:22]}{dom_s}")
 
     ax_cand.barh(y_idx, probs, color=colors, height=0.58, alpha=0.92)
     ax_cand.set_yticks(y_idx)
-    ax_cand.set_yticklabels(labels, fontsize=7.6)
+    ax_cand.set_yticklabels(labels, fontsize=7.4)
     ax_cand.invert_yaxis()
     max_p = max(probs, default=10.0)
-    ax_cand.set_xlim(0, max(max_p * 2.15, 16.0))
+    ax_cand.set_xlim(0, max(max_p * 2.45, 20.0))
     ax_cand.set_xlabel(
-        _t("模型策略概率 (%)  [蓝★=实际选择  绿◆=最优推演参考]", "Policy Prob (%)  [Blue★=Chosen  Green◆=Best Projected EV]", lang),
-        fontsize=8.3,
+        _t("策略概率 (%)  [蓝★=所选  紫[N]=Nash均衡  绿◆=最优EV  灰=IESDS劣势]", "Policy Prob (%)  [Blue★=Chosen  Purple[N]=Nash  Green◆=Best EV]", lang),
+        fontsize=7.9,
     )
     ax_cand.grid(axis="x", linestyle=":", alpha=0.5)
     ax_cand.set_title(
-        _t("候选决策对比：策略概率 vs 推演期望收益 (EV / 下限)", "Candidate Decisions: Policy Prob vs Projected EV & Worst-Case", lang),
-        fontsize=9.6,
+        _t("候选策略对比：RL 概率 vs Nash 权重 / EV / Max-Min 保底", "Candidates: RL Prob vs Nash p* / EV / Max-Min Floor", lang),
+        fontsize=9.4,
         fontweight="bold",
         color=TEXT_PRIMARY,
     )
 
     for i, c in enumerate(cands):
-        floor_lbl = _t("下限", "Min", lang)
-        ev_str = f" {c.policy_prob*100:.1f}% | EV:{c.expected_outcome_score:+.2f} ({floor_lbl}:{c.worst_case_score:+.2f})"
+        nash_s = f" | Nash:{int(round(c.nash_prob*100))}%" if c.nash_prob >= 0.01 else ""
+        floor_val = c.maxmin_value if abs(c.maxmin_value) > 1e-4 else (c.cvar_20_score if abs(c.cvar_20_score) > 1e-4 else c.worst_case_score)
+        ev_str = f" {c.policy_prob*100:.1f}%{nash_s} | EV:{c.expected_outcome_score:+.2f} (MM:{floor_val:+.2f})"
         ax_cand.text(
             c.policy_prob * 100.0 + max_p * 0.03,
             i,
             ev_str,
             va="center",
-            fontsize=7.6,
-            fontweight="bold" if c.is_chosen else "normal",
-            color=TEXT_PRIMARY,
+            fontsize=7.2,
+            fontweight="bold" if (c.is_chosen or c is best_nash_cand) else "normal",
+            color=TEXT_MUTED if c.is_dominated else TEXT_PRIMARY,
         )
 
-    # --- Row 2 Right: Decision x Opponent Response Payoff Heatmap ---
+    # --- Row 2 Right: Game-Theoretic IESDS + Nash + Monte Carlo RNG Payoff Heatmap ---
     ax_hm = fig.add_subplot(gs_mid[1])
-    hm_cands = cands[:5]
-    opp_resps = rec.opp_responses_considered[:3]
+    surv_r = [r for r in (gt.get("surviving_rows") or []) if r < len(rec.candidates)]
+    surv_c = [c for c in (gt.get("surviving_cols") or []) if c < len(rec.opp_responses_considered)]
+    # Prefer non-dominated rational core (while always guaranteeing chosen row is visible!)
+    chosen_orig_idx = next((i for i, c in enumerate(rec.candidates) if c.is_chosen), 0)
+    if surv_r and len(surv_r) >= 1:
+        hm_row_indices = list(surv_r[:5])
+        if chosen_orig_idx not in hm_row_indices and chosen_orig_idx < len(rec.candidates):
+            hm_row_indices = (hm_row_indices[:4] + [chosen_orig_idx])
+    else:
+        hm_row_indices = list(range(min(5, len(rec.candidates))))
+
+    if surv_c and len(surv_c) >= 1:
+        hm_col_indices = list(surv_c[:4])
+    else:
+        hm_col_indices = list(range(min(4, len(rec.opp_responses_considered))))
+
+    hm_cands = [rec.candidates[i] for i in hm_row_indices]
+    opp_resps = [rec.opp_responses_considered[j] for j in hm_col_indices]
     if hm_cands and opp_resps:
         mat = np.zeros((len(hm_cands), len(opp_resps)), dtype=np.float64)
         cell_texts: list[list[str]] = [["" for _ in opp_resps] for _ in hm_cands]
         for r_i, cand in enumerate(hm_cands):
             by_opp = {b.opp_response_idx: b for b in cand.outcomes_vs_opp}
-            for c_i in range(len(opp_resps)):
-                br = by_opp.get(c_i)
+            for c_i, orig_ci in enumerate(hm_col_indices):
+                br = by_opp.get(orig_ci)
                 if br is not None:
                     mat[r_i, c_i] = br.net_advantage
-                    cell_texts[r_i][c_i] = f"{br.net_advantage:+.2f}\n{_branch_summary(br, lang)}"
+                    rng_tail = f"\nσ={br.std_advantage:.2f}" if br.std_advantage > 0.01 else ""
+                    if br.miss_rate > 0.03:
+                        rng_tail = f"\nMiss{int(round(br.miss_rate*100))}% σ={br.std_advantage:.2f}"
+                    cell_texts[r_i][c_i] = f"{br.net_advantage:+.2f}\n{_branch_summary(br, lang)[:22]}{rng_tail}"
 
         im = ax_hm.imshow(mat, cmap="RdYlGn", vmin=-1.0, vmax=1.0, aspect="auto")
         ax_hm.set_xticks(range(len(opp_resps)))
         ax_hm.set_xticklabels(
-            [f"{_opp_short(o, lang)[:22]}\n(P={o.prob*100:.0f}%)" for o in opp_resps],
-            fontsize=7.9,
+            [
+                f"{_opp_short(o, lang)[:15]}\nP={o.prob*100:.0f}% | q*={o.nash_prob*100:.0f}%"
+                if o.nash_prob > 0.005
+                else f"{_opp_short(o, lang)[:15]}\n(P={o.prob*100:.0f}%)"
+                for o in opp_resps
+            ],
+            fontsize=7.0,
         )
         ax_hm.set_yticks(range(len(hm_cands)))
         hm_ylabels = []
         cand_word = _t("候选", "Opt", lang)
-        for i, c in enumerate(hm_cands, start=1):
+        for orig_ri, c in zip(hm_row_indices, hm_cands):
+            n_tag = f" p*={int(round(c.nash_prob*100))}%" if c.nash_prob >= 0.05 else ""
             if c.is_chosen:
-                hm_ylabels.append(f"★ {cand_word} #{i}")
-            elif best_ev_cand is not None and c is best_ev_cand:
-                hm_ylabels.append(f"◆ {cand_word} #{i}")
+                hm_ylabels.append(f"★ {cand_word}#{orig_ri+1}{n_tag}")
+            elif best_nash_cand is not None and c is best_nash_cand:
+                hm_ylabels.append(f"[N] {cand_word}#{orig_ri+1}{n_tag}")
             else:
-                hm_ylabels.append(f"{cand_word} #{i}")
-        ax_hm.set_yticklabels(hm_ylabels, fontsize=8.5, fontweight="bold")
+                hm_ylabels.append(f"{cand_word}#{orig_ri+1}{n_tag}")
+        ax_hm.set_yticklabels(hm_ylabels, fontsize=7.9, fontweight="bold")
         for r_i in range(len(hm_cands)):
             for c_i in range(len(opp_resps)):
                 val = mat[r_i, c_i]
@@ -704,72 +988,190 @@ def _render_decision_page(doc: BattleAnalysisDocument, rec: DecisionRecord, lang
                     cell_texts[r_i][c_i],
                     ha="center",
                     va="center",
-                    fontsize=7.7,
+                    fontsize=7.0,
                     fontweight="bold" if hm_cands[r_i].is_chosen else "normal",
                     color=txt_col,
                 )
-        ax_hm.set_title(
-            _t("候选 #1~#5 × 对手可能响应：可能结果收益矩阵", "Options #1~#5 x Plausible Opponent Lines: Outcome Matrix", lang),
-            fontsize=9.6,
-            fontweight="bold",
-            color=TEXT_PRIMARY,
+        elim_r_n = len(gt.get("eliminated_rows", []))
+        elim_c_n = len(gt.get("eliminated_cols", []))
+        gv_str = f"v*={float(gt['game_value']):+.2f}" if "game_value" in gt else ""
+        hm_title = (
+            _t(
+                f"博弈矩阵 [IESDS剔除 {elim_r_n}行/{elim_c_n}列 · Nash {gv_str}]",
+                f"Payoff Matrix [IESDS -{elim_r_n}R/-{elim_c_n}C · Nash {gv_str}]",
+                lang,
+            )
+            if gt
+            else _t("候选 × 对手可能响应：收益矩阵", "Options x Opponent Lines: Payoff Matrix", lang)
         )
+        ax_hm.set_title(hm_title, fontsize=9.2, fontweight="bold", color=TEXT_PRIMARY)
         cbar = fig.colorbar(im, ax=ax_hm, fraction=0.042, pad=0.02)
-        cbar.set_label(_t("净优势估值", "Net Advantage", lang), fontsize=8)
-        cbar.ax.tick_params(labelsize=7.5)
+        cbar.set_label(_t("净优势", "Net Adv", lang), fontsize=7.8)
+        cbar.ax.tick_params(labelsize=7.3)
     else:
         ax_hm.text(0.5, 0.5, _t("无可用对手响应推演数据", "No opponent response projections", lang), ha="center", va="center", fontsize=10, color=TEXT_MUTED)
         ax_hm.axis("off")
 
-    # --- Row 3 Left: Actual Turn Outcome ---
+    # --- Row 3 Left: Actual Turn Execution (Both Sides' Moves + Real RNG State + Timeline) ---
     ax_act = fig.add_subplot(gs_bot[0])
     ax_act.set_xlim(0, 1)
     ax_act.set_ylim(0, 1)
     ax_act.axis("off")
     _draw_card(ax_act, 0.0, 0.0, 1.0, 1.0, facecolor=BG_CARD, edgecolor=BORDER_COLOR, lw=1.0, radius=0.02)
-    ax_act.text(0.03, 0.87, _t("实际回合结果对照 (Actual Execution)", "Actual Turn Outcome", lang), fontsize=9.8, fontweight="bold", color=TEXT_PRIMARY)
 
     if rec.actual_outcome is not None:
         ao = rec.actual_outcome
+        ax_act.text(
+            0.025,
+            0.91,
+            _t("实际回合执行：双方出招、行动顺序与随机数 (RNG) 状态", "Actual Execution: Both Sides, Turn Order & Observed RNG", lang),
+            fontsize=9.3,
+            fontweight="bold",
+            color=TEXT_PRIMARY,
+        )
         d_wp = (ao.win_prob_after - rec.win_prob_before) * 100.0
         wp_col = "#16A34A" if d_wp >= 0 else "#DC2626"
         act_hdr = (
-            f"Win Prob: {rec.win_prob_before*100:.1f}% -> {ao.win_prob_after*100:.1f}% ({d_wp:+.1f}%)   |   HP Delta: P1 {ao.my_hp_delta_actual*100:+.0f}% / P2 {ao.opp_hp_delta_actual*100:+.0f}%"
+            f"Win: {rec.win_prob_before*100:.1f}%->{ao.win_prob_after*100:.1f}% ({d_wp:+.1f}%) | HP: P1 {ao.my_hp_delta_actual*100:+.0f}% / P2 {ao.opp_hp_delta_actual*100:+.0f}%"
             if lang == "en"
-            else f"胜率变化: {rec.win_prob_before*100:.1f}% → {ao.win_prob_after*100:.1f}% ({d_wp:+.1f}%)   |   实际血量变化: 己 {ao.my_hp_delta_actual*100:+.0f}% / 敌 {ao.opp_hp_delta_actual*100:+.0f}%"
+            else f"胜率: {rec.win_prob_before*100:.1f}%→{ao.win_prob_after*100:.1f}% ({d_wp:+.1f}%) | 血量: 己{ao.my_hp_delta_actual*100:+.0f}% / 敌{ao.opp_hp_delta_actual*100:+.0f}%"
         )
-        ax_act.text(0.03, 0.70, act_hdr, fontsize=8.3, fontweight="bold", color=wp_col)
-        ev_list = ao.events_en if (lang == "en" and ao.events_en) else ao.events
-        for ei, ev in enumerate(ev_list[:4]):
-            ax_act.text(0.03, 0.52 - ei * 0.145, f"• {ev[:72]}", fontsize=8.0, color=TEXT_MUTED)
-    else:
-        ax_act.text(0.03, 0.50, _t("（暂无回合后记录）", "(No post-turn record)", lang), fontsize=8.5, color=TEXT_MUTED)
+        ax_act.text(0.025, 0.795, act_hdr, fontsize=8.0, fontweight="bold", color=wp_col)
 
-    # --- Row 3 Right: Automated Rationality Audit ---
+        # Both sides' actual moves & inferred strategy
+        p1_str = _pdf_safe(chosen_desc)[:50]
+        p2_str = _pdf_safe((ao.opp_action_en if lang == "en" else ao.opp_action_zh) or _t("未记录", "N/A", lang))
+        p2_st = _pdf_safe((ao.opp_strategy_en if lang == "en" else ao.opp_strategy_zh) or "")
+        ax_act.text(0.025, 0.685, f"{_t('己方 P1', 'P1', lang)}: {p1_str}", fontsize=7.6, color=BLUE_PRIMARY, fontweight="bold")
+        ax_act.text(
+            0.025,
+            0.585,
+            f"{_t('对手 P2', 'P2', lang)}{f' [{p2_st}]' if p2_st else ''}: {p2_str[:52]}",
+            fontsize=7.6,
+            color=RED_OPP,
+            fontweight="bold",
+        )
+
+        # Observed RNG status banner
+        rng_sum = _pdf_safe((ao.rng_summary_en if lang == "en" else ao.rng_summary_zh) or "")
+        rng_evs = [_pdf_safe(x) for x in ((ao.rng_events_en if lang == "en" else ao.rng_events_zh) or [])]
+        y_cur = 0.475
+        if rng_sum:
+            rng_bg = "#FEF3C7" if rng_evs else "#F1F5F9"
+            rng_fg = "#92400E" if rng_evs else TEXT_MUTED
+            _draw_card(ax_act, 0.02, y_cur - 0.055, 0.96, 0.10, facecolor=rng_bg, edgecolor="#F59E0B" if rng_evs else "#CBD5E1", lw=0.7, radius=0.01)
+            ax_act.text(0.032, y_cur - 0.005, f"RNG: {rng_sum[:64]}", fontsize=7.4, fontweight="bold", color=rng_fg, va="center")
+            y_cur -= 0.125
+
+        # Show key RNG triggers + chronological action order / board events
+        detail_lines: list[str] = []
+        for re_ln in rng_evs[:2]:
+            detail_lines.append(re_ln)
+        order_lns = [_pdf_safe(x) for x in ((ao.action_order_en if lang == "en" else ao.action_order_zh) or [])]
+        if order_lns:
+            for ol in order_lns[:4]:
+                if len(detail_lines) >= 4:
+                    break
+                detail_lines.append(ol)
+        else:
+            ev_list = ao.events_en if (lang == "en" and ao.events_en) else ao.events
+            for ev in ev_list[:4]:
+                if len(detail_lines) >= 4:
+                    break
+                detail_lines.append(_pdf_safe(ev))
+
+        for ln in detail_lines[:4]:
+            if y_cur < 0.05:
+                break
+            ax_act.text(0.025, y_cur, f"• {ln[:70]}", fontsize=7.3, color=TEXT_MUTED, va="center")
+            y_cur -= 0.095
+    else:
+        # L1 Custom Scenario (no post-turn execution yet): show Speed-Line & Pre-Turn RNG Risk Forecast!
+        ax_act.text(
+            0.025,
+            0.91,
+            _t("速度线先手率与本回合潜在随机数 (RNG) 风险预警", "Speed Order P(outspeed) & Pre-Turn RNG Risk Forecast", lang),
+            fontsize=9.2,
+            fontweight="bold",
+            color=TEXT_PRIMARY,
+        )
+        sp_lines = [_pdf_safe(x) for x in ((rec.speed_analysis_en if lang == "en" else rec.speed_analysis_zh) or [])]
+        fc_lines = [_pdf_safe(x) for x in ((rec.rng_forecast_en if lang == "en" else rec.rng_forecast_zh) or [])]
+        y_cur = 0.78
+        ax_act.text(0.025, y_cur, _t("[Speed] 场上速度线对比：", "[Speed] Speed Matchups:", lang), fontsize=8.0, fontweight="bold", color=BLUE_PRIMARY)
+        y_cur -= 0.10
+        for s_ln in (sp_lines[:3] or [_t("常规速度序", "Standard order", lang)]):
+            ax_act.text(0.035, y_cur, f"• {s_ln[:68]}", fontsize=7.5, color=TEXT_PRIMARY)
+            y_cur -= 0.095
+        y_cur -= 0.03
+        ax_act.text(0.025, y_cur, _t("[RNG] 潜在随机数风险因素：", "[RNG] Pre-Turn Risk Factors:", lang), fontsize=8.0, fontweight="bold", color="#B45309")
+        y_cur -= 0.10
+        for f_ln in (fc_lines[:3] or [_t("16段伤害乱数[0.85..1.00]与1/24随机暴击", "16-roll damage [0.85..1.00] & 1/24 crit", lang)]):
+            if y_cur < 0.06:
+                break
+            ax_act.text(0.035, y_cur, f"• {f_ln[:68]}", fontsize=7.4, color=TEXT_MUTED)
+            y_cur -= 0.095
+
+    # --- Row 3 Right: 4-Stage Transparent Reasoning Process + Multi-Step PV + Audit ---
     ax_aud = fig.add_subplot(gs_bot[1])
     ax_aud.set_xlim(0, 1)
     ax_aud.set_ylim(0, 1)
     ax_aud.axis("off")
     _draw_card(ax_aud, 0.0, 0.0, 1.0, 1.0, facecolor=BG_CARD, edgecolor=tag_col, lw=1.3, radius=0.02)
-    ax_aud.text(0.03, 0.87, _t("模型决策合理性诊断 (Rationality Audit)", "Model Decision Rationality Audit", lang), fontsize=9.8, fontweight="bold", color=TEXT_PRIMARY)
+    ax_aud.text(
+        0.025,
+        0.91,
+        _t("深度推理过程、多步 Max-Min 路径与决策合理性审计", "4-Stage Reasoning Trace, Multi-Step PV & Rationality Audit", lang),
+        fontsize=9.3,
+        fontweight="bold",
+        color=TEXT_PRIMARY,
+    )
 
     if rec.audit is not None:
         aud = rec.audit
         aud_hdr = (
-            f"Verdict: {_tag_label(aud.tag, lang)}   |   Regret={aud.regret_vs_best_ev:.2f}   |   Risk: {aud.risk_level}"
+            f"Verdict: {_tag_label(aud.tag, lang)} | Regret={aud.regret_vs_best_ev:.2f} | Risk: {aud.risk_level}"
             if lang == "en"
-            else f"评级: {_tag_label(aud.tag, lang)}   |   遗憾值 Regret={aud.regret_vs_best_ev:.2f}   |   风险等级: {aud.risk_level}"
+            else f"评级: {_tag_label(aud.tag, lang)} | 遗憾值 Regret={aud.regret_vs_best_ev:.2f} | 风险: {aud.risk_level}"
         )
-        ax_aud.text(0.03, 0.70, aud_hdr, fontsize=8.4, fontweight="bold", color=tag_col)
-        notes = aud.rationale_notes_en if (lang == "en" and aud.rationale_notes_en) else aud.rationale_notes
-        wrap_w = 64 if lang == "en" else 46
-        y_cursor = 0.53
-        for note in notes[:3]:
-            for wl in textwrap.wrap(note, width=wrap_w)[:2]:
-                if y_cursor < 0.08:
-                    break
-                ax_aud.text(0.03, y_cursor, f"• {wl}", fontsize=8.0, color=TEXT_MUTED)
-                y_cursor -= 0.135
+        ax_aud.text(0.025, 0.80, aud_hdr, fontsize=8.1, fontweight="bold", color=tag_col)
+
+    r_steps = [_pdf_safe(x) for x in ((rec.reasoning_steps_en if lang == "en" else rec.reasoning_steps_zh) or [])]
+    if not r_steps and rec.audit is not None:
+        r_steps = [_pdf_safe(x) for x in (rec.audit.rationale_notes_en if (lang == "en" and rec.audit.rationale_notes_en) else rec.audit.rationale_notes)]
+
+    wrap_w = 72 if lang == "en" else 52
+    y_cursor = 0.705
+    for note in r_steps[:4]:
+        for w_idx, wl in enumerate(textwrap.wrap(note, width=wrap_w)[:2]):
+            if y_cursor < 0.255:
+                break
+            prefix_b = "" if (note.startswith(("①", "②", "③", "④", "1.", "2.", "3.", "4.")) and w_idx == 0) else ("• " if w_idx == 0 else "  ")
+            ax_aud.text(0.025, y_cursor, f"{prefix_b}{wl}", fontsize=7.2, color=TEXT_PRIMARY if w_idx == 0 else TEXT_MUTED, va="center")
+            y_cursor -= 0.082
+
+    # Append top Multi-Step Max-Min Principal Variation (PV) trajectory if present
+    pv_lines = gt.get("pv_lines") or []
+    if pv_lines:
+        pv0 = pv_lines[0]
+        pv_steps = [_pdf_safe(s) for s in ((pv0.get("steps_en") if lang == "en" else pv0.get("steps_zh")) or [])]
+        if pv_steps:
+            _draw_card(ax_aud, 0.02, 0.025, 0.96, 0.185, facecolor="#F5F3FF", edgecolor="#A78BFA", lw=0.8, radius=0.01)
+            pv_txt = "  ->  ".join(s[:40] for s in pv_steps[:2])
+            ax_aud.text(
+                0.032,
+                0.158,
+                _t(
+                    f"[PV] 多步 Max-Min 关键路径 (Nash EV {pv0.get('nash_value', 0):+.2f} / 保底 {pv0.get('maxmin_value', 0):+.2f}):",
+                    f"[PV] Multi-Step PV (Nash EV {pv0.get('nash_value', 0):+.2f} / MaxMin {pv0.get('maxmin_value', 0):+.2f}):",
+                    lang,
+                ),
+                fontsize=7.2,
+                fontweight="bold",
+                color="#5B21B6",
+                va="center",
+            )
+            ax_aud.text(0.032, 0.074, pv_txt[:82], fontsize=6.9, color="#4C1D95", va="center")
 
     return fig
 

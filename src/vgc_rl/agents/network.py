@@ -1,17 +1,26 @@
-"""Lightweight Entity-Attention Autoregressive Actor-Critic for Gen 9 VGC Doubles.
+"""Recurrent Belief Entity-Transformer + Distributional Quantile Autoregressive Actor-Critic.
 
-Factorizes the 107 x 107 joint doubles action space into:
-    pi(a0, a1 | s) = pi_0(a0 | s) * pi_1(a1 | s, a0)
-
-This keeps VRAM usage tiny (< 150 MB on RTX 3050 Ti) while allowing Slot 1 to coordinate
-directly with Slot 0's choice (e.g., Protect + Spread, Fake Out + Setup, Tera exclusion).
+Designed specifically for Gen 9 VGC Doubles as a Stochastic Imperfect-Information Game:
+1. Entity-Transformer encodes [Global + 6 Own + 6 Opponent] tokens with Bayesian belief &
+   RNG volatility features.
+2. Recurrent Belief GRU (`h_t = GRU(ctx_t, h_{t-1})`) maintains cross-turn memory over tempo,
+   observed speed order, and opponent behavioral tendencies.
+3. Auxiliary Opponent-Brought Belief Head (`CTDE`: trained with privileged ground-truth 4-of-6
+   selections during training, executed purely from partial observations at inference) feeds
+   inferred backline beliefs directly back into the decision representation.
+4. Distributional Quantile Value Critic outputs N return quantiles Z(h_t), giving expected
+   value E[Z], RNG/outcome volatility std(Z), downside tail risk CVaR_20(Z), and upside Top_20(Z).
+5. Autoregressive Doubles Actor factorizes the 107 x 107 joint action space into:
+       pi(a0, a1 | h_t) = pi_0(a0 | h_t) * pi_1(a1 | h_t, a0)
+   under exact Gen 9 hierarchical legal action masks.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
 import torch
@@ -22,6 +31,8 @@ from vgc_rl.config import ModelConfig
 from vgc_rl.env.action_space import ACTION_DIM, JointMaskTable
 from vgc_rl.env.observation import GLOBAL_DIM, MON_DIM, NUM_SLOTS_PER_SIDE, OBS_DIM
 
+logger = logging.getLogger("vgc_rl.network")
+
 
 @dataclass(frozen=True)
 class ActionRecommendation:
@@ -29,37 +40,86 @@ class ActionRecommendation:
     a1: int
     prob: float
     value: float
+    value_std: float = 0.0
+    value_cvar: float = 0.0
+
+
+@dataclass(frozen=True)
+class ValueDistribution:
+    mean: float
+    std: float
+    cvar_20: float
+    top_20: float
+    quantiles: np.ndarray
 
 
 def _masked_logits(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """Apply binary mask (1=valid, 0=invalid) safely without producing NaNs."""
     valid = mask > 0.5
-    # Guarantee at least slot 0 (Pass) is valid if a degenerate all-zero mask ever arrives
     any_valid = valid.any(dim=-1, keepdim=True)
-    safe_valid = torch.where(any_valid, valid, torch.zeros_like(valid).index_fill(-1, torch.tensor(0, device=logits.device), True))
+    safe_valid = torch.where(
+        any_valid,
+        valid,
+        torch.zeros_like(valid).index_fill(-1, torch.tensor(0, device=logits.device), True),
+    )
     return logits.masked_fill(~safe_valid, -1e9)
 
 
+def quantile_huber_loss(
+    pred_quantiles: torch.Tensor,
+    targets: torch.Tensor,
+    taus: torch.Tensor,
+    kappa: float = 1.0,
+) -> torch.Tensor:
+    """QR-DQN / IQN Quantile Huber loss for distributional return estimation.
+
+    Args:
+        pred_quantiles: (B, N) predicted quantile values.
+        targets: (B,) scalar Monte Carlo / GAE return targets.
+        taus: (N,) quantile midpoints in (0, 1).
+        kappa: Huber threshold.
+    """
+    td_error = targets.unsqueeze(-1) - pred_quantiles  # (B, N)
+    abs_err = td_error.abs()
+    huber = torch.where(
+        abs_err <= kappa,
+        0.5 * td_error.pow(2),
+        kappa * (abs_err - 0.5 * kappa),
+    )
+    weight = torch.abs(taus.unsqueeze(0) - (td_error.detach() < 0.0).float())
+    return (weight * huber).mean()
+
+
 class VGCAutoregressivePolicy(nn.Module):
-    """Entity-Transformer encoder + Autoregressive Doubles Actor + Value Critic."""
+    """Recurrent Belief Entity-Transformer + Distributional Quantile Autoregressive Policy."""
+
+    SCHEMA_VERSION = 2
 
     def __init__(
         self,
         model_config: Optional[ModelConfig] = None,
         action_dim: int = ACTION_DIM,
+        *,
+        global_dim: int = GLOBAL_DIM,
+        mon_dim: int = MON_DIM,
     ) -> None:
         super().__init__()
         self.config = model_config or ModelConfig()
         self.action_dim = action_dim
+        self.global_dim = global_dim
+        self.mon_dim = mon_dim
+        self.obs_dim = global_dim + 2 * NUM_SLOTS_PER_SIDE * mon_dim
         d = self.config.d_model
+        n_q = max(1, int(self.config.num_quantiles))
+        self.num_quantiles = n_q
 
         self.global_proj = nn.Sequential(
-            nn.Linear(GLOBAL_DIM, d),
+            nn.Linear(global_dim, d),
             nn.LayerNorm(d),
             nn.GELU(),
         )
         self.mon_proj = nn.Sequential(
-            nn.Linear(MON_DIM, d),
+            nn.Linear(mon_dim, d),
             nn.LayerNorm(d),
             nn.GELU(),
         )
@@ -91,6 +151,20 @@ class VGCAutoregressivePolicy(nn.Module):
             nn.GELU(),
         )
 
+        # Recurrent Belief Memory (cross-turn POMDP belief state h_t)
+        self.belief_gru = nn.GRUCell(d, d)
+        self.belief_norm = nn.LayerNorm(d)
+
+        # CTDE Auxiliary Opponent-Brought Belief Head (predicts 6-slot opponent brought probs)
+        # Feeds back into the latent decision context so actor & critic condition on inferred backline!
+        self.opp_brought_head = nn.Sequential(
+            nn.Linear(d, max(32, d // 2)),
+            nn.GELU(),
+            nn.Linear(max(32, d // 2), NUM_SLOTS_PER_SIDE),
+        )
+        self.belief_feedback = nn.Linear(NUM_SLOTS_PER_SIDE, d)
+
+        # Autoregressive Joint Doubles Actor
         self.slot0_head = nn.Linear(d, action_dim)
         self.action0_embed = nn.Embedding(action_dim, self.config.action_embed_dim)
         self.slot1_head = nn.Sequential(
@@ -98,21 +172,37 @@ class VGCAutoregressivePolicy(nn.Module):
             nn.GELU(),
             nn.Linear(d, action_dim),
         )
-        self.value_head = nn.Sequential(
+
+        # Distributional Quantile Critic (N quantiles -> mean E[Z], std(Z), CVaR_20, Top_20)
+        self.quantile_head = nn.Sequential(
             nn.Linear(d, d),
             nn.GELU(),
-            nn.Linear(d, 1),
+            nn.Linear(d, n_q),
         )
+        taus = (torch.arange(n_q, dtype=torch.float32) + 0.5) / float(n_q)
+        self.register_buffer("taus", taus)
 
-    def encode_context(self, obs: torch.Tensor) -> torch.Tensor:
-        """Encode flat observation (B, OBS_DIM) into contextual state embedding (B, d_model)."""
+    def init_hidden(
+        self,
+        batch_size: int = 1,
+        device: Optional[torch.device] = None,
+    ) -> torch.Tensor:
+        dev = device if device is not None else next(self.parameters()).device
+        return torch.zeros(batch_size, self.config.d_model, dtype=torch.float32, device=dev)
+
+    def encode_with_belief(
+        self,
+        obs: torch.Tensor,
+        hidden: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode observation + recurrent belief state into (decision_ctx, next_hidden, opp_brought_logits)."""
         if obs.dim() == 1:
             obs = obs.unsqueeze(0)
         bsz = obs.shape[0]
-        assert obs.shape[-1] == OBS_DIM, f"Expected obs dim {OBS_DIM}, got {obs.shape[-1]}"
+        assert obs.shape[-1] == self.obs_dim, f"Expected obs dim {self.obs_dim}, got {obs.shape[-1]}"
 
-        global_vec = obs[:, :GLOBAL_DIM]
-        mons_flat = obs[:, GLOBAL_DIM:].reshape(bsz, 2 * NUM_SLOTS_PER_SIDE, MON_DIM)
+        global_vec = obs[:, : self.global_dim]
+        mons_flat = obs[:, self.global_dim :].reshape(bsz, 2 * NUM_SLOTS_PER_SIDE, self.mon_dim)
 
         g_tok = self.global_proj(global_vec).unsqueeze(1)  # (B, 1, d)
         m_toks = self.mon_proj(mons_flat)  # (B, 12, d)
@@ -122,21 +212,119 @@ class VGCAutoregressivePolicy(nn.Module):
         g_out = encoded[:, 0, :]
         my_out = encoded[:, 1 : 1 + NUM_SLOTS_PER_SIDE, :].mean(dim=1)
         opp_out = encoded[:, 1 + NUM_SLOTS_PER_SIDE :, :].mean(dim=1)
-        return self.context_proj(torch.cat([g_out, my_out, opp_out], dim=-1))
+        frame_ctx = self.context_proj(torch.cat([g_out, my_out, opp_out], dim=-1))
+
+        if hidden is None:
+            h_prev = torch.zeros_like(frame_ctx)
+        else:
+            h_prev = hidden.to(frame_ctx.device, dtype=frame_ctx.dtype)
+            if h_prev.dim() == 1:
+                h_prev = h_prev.unsqueeze(0)
+            if h_prev.shape[0] != bsz:
+                h_prev = h_prev.expand(bsz, -1)
+
+        if self.config.use_recurrent_belief:
+            h_next = self.belief_norm(self.belief_gru(frame_ctx, h_prev) + 0.5 * frame_ctx)
+        else:
+            h_next = frame_ctx
+
+        opp_brought_logits = self.opp_brought_head(h_next)
+        if self.config.use_aux_belief_head:
+            decision_ctx = h_next + 0.15 * torch.tanh(self.belief_feedback(torch.sigmoid(opp_brought_logits)))
+        else:
+            decision_ctx = h_next
+
+        return decision_ctx, h_next, opp_brought_logits
+
+    def encode_context(
+        self,
+        obs: torch.Tensor,
+        hidden: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Encode flat observation (B, OBS_DIM) into contextual belief embedding (B, d_model)."""
+        ctx, _, _ = self.encode_with_belief(obs, hidden=hidden)
+        return ctx
+
+    def value_head(self, ctx: torch.Tensor) -> torch.Tensor:
+        """Backward-compatible scalar expected value E[Z(h)] with shape (B, 1)."""
+        return self.quantile_head(ctx).mean(dim=-1, keepdim=True)
+
+    def predict_value_distribution(self, ctx: torch.Tensor) -> ValueDistribution:
+        """Compute distributional return statistics (mean, std, CVaR_20, Top_20) for a single state."""
+        q_t = self.quantile_head(ctx)
+        if q_t.dim() == 2:
+            q_t = q_t[0]
+        q_np = np.sort(q_t.detach().cpu().numpy().astype(np.float64))
+        tail_k = max(1, len(q_np) // 5)
+        return ValueDistribution(
+            mean=float(np.mean(q_np)),
+            std=float(np.std(q_np)),
+            cvar_20=float(np.mean(q_np[:tail_k])),
+            top_20=float(np.mean(q_np[-tail_k:])),
+            quantiles=q_np,
+        )
 
     def forward_logits(
         self,
         obs: torch.Tensor,
         a0: Optional[torch.Tensor] = None,
+        hidden: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        ctx = self.encode_context(obs)
+        ctx = self.encode_context(obs, hidden=hidden)
         logits0 = self.slot0_head(ctx)
-        value = self.value_head(ctx).squeeze(-1)
+        value = self.quantile_head(ctx).mean(dim=-1)
         if a0 is None:
             return logits0, None, value
         a0_emb = self.action0_embed(a0.long())
         logits1 = self.slot1_head(torch.cat([ctx, a0_emb], dim=-1))
         return logits0, logits1, value
+
+    @torch.no_grad()
+    def act_with_belief(
+        self,
+        obs: np.ndarray,
+        mask_table: JointMaskTable,
+        *,
+        device: torch.device,
+        hidden: Optional[torch.Tensor] = None,
+        deterministic: bool = False,
+        temperature: float = 1.0,
+    ) -> dict[str, object]:
+        """Select a joint action (a0, a1) while updating recurrent belief state & value distribution."""
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+        ctx, next_hidden, opp_brought_logits = self.encode_with_belief(obs_t, hidden=hidden)
+        v_dist = self.predict_value_distribution(ctx)
+        opp_brought_probs = torch.sigmoid(opp_brought_logits).squeeze(0).cpu().numpy()
+
+        temp = max(float(temperature), 1e-3)
+        mask0_np = mask_table.slot0_mask
+        mask0_t = torch.as_tensor(mask0_np, dtype=torch.float32, device=device).unsqueeze(0)
+        logits0 = _masked_logits(self.slot0_head(ctx) / temp, mask0_t)
+        dist0 = Categorical(logits=logits0)
+        a0_t = torch.argmax(logits0, dim=-1) if deterministic else dist0.sample()
+        a0 = int(a0_t.item())
+        logp0 = float(dist0.log_prob(a0_t).item())
+
+        mask1_np = mask_table.get_slot1_mask(a0)
+        mask1_t = torch.as_tensor(mask1_np, dtype=torch.float32, device=device).unsqueeze(0)
+        a0_emb = self.action0_embed(a0_t)
+        logits1 = _masked_logits(self.slot1_head(torch.cat([ctx, a0_emb], dim=-1)) / temp, mask1_t)
+        dist1 = Categorical(logits=logits1)
+        a1_t = torch.argmax(logits1, dim=-1) if deterministic else dist1.sample()
+        a1 = int(a1_t.item())
+        logp1 = float(dist1.log_prob(a1_t).item())
+
+        return {
+            "a0": a0,
+            "a1": a1,
+            "logp": logp0 + logp1,
+            "value": v_dist.mean,
+            "value_dist": v_dist,
+            "mask0": mask0_np.copy(),
+            "mask1": mask1_np.copy(),
+            "next_hidden": next_hidden.detach(),
+            "opp_brought_probs": opp_brought_probs,
+        }
 
     @torch.no_grad()
     def act(
@@ -146,40 +334,52 @@ class VGCAutoregressivePolicy(nn.Module):
         *,
         device: torch.device,
         deterministic: bool = False,
+        hidden: Optional[torch.Tensor] = None,
     ) -> tuple[int, int, float, float, np.ndarray, np.ndarray]:
-        """Select a joint action (a0, a1) respecting exact hierarchical masks.
+        """Backward-compatible action selector returning (a0, a1, logp, value, mask0, mask1)."""
+        res = self.act_with_belief(
+            obs,
+            mask_table,
+            device=device,
+            hidden=hidden,
+            deterministic=deterministic,
+        )
+        return (
+            int(res["a0"]),
+            int(res["a1"]),
+            float(res["logp"]),
+            float(res["value"]),
+            res["mask0"],
+            res["mask1"],
+        )
+
+    def evaluate_actions_full(
+        self,
+        obs: torch.Tensor,
+        a0: torch.Tensor,
+        a1: torch.Tensor,
+        mask0: torch.Tensor,
+        mask1: torch.Tensor,
+        hidden: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Batched PPO + Distributional Critic + CTDE Belief evaluation.
 
         Returns:
-            ``(a0, a1, joint_log_prob, value, mask0, mask1)``
+            ``(joint_log_prob, joint_entropy, quantiles(B, N), value_mean(B,), opp_brought_logits(B, 6))``
         """
-        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-        ctx = self.encode_context(obs_t)
-        value = float(self.value_head(ctx).squeeze(-1).item())
+        ctx, _, opp_brought_logits = self.encode_with_belief(obs, hidden=hidden)
+        logits0 = self.slot0_head(ctx)
+        a0_emb = self.action0_embed(a0.long())
+        logits1 = self.slot1_head(torch.cat([ctx, a0_emb], dim=-1))
 
-        mask0_np = mask_table.slot0_mask
-        mask0_t = torch.as_tensor(mask0_np, dtype=torch.float32, device=device).unsqueeze(0)
-        logits0 = _masked_logits(self.slot0_head(ctx), mask0_t)
-        dist0 = Categorical(logits=logits0)
-        if deterministic:
-            a0_t = torch.argmax(logits0, dim=-1)
-        else:
-            a0_t = dist0.sample()
-        a0 = int(a0_t.item())
-        logp0 = float(dist0.log_prob(a0_t).item())
+        dist0 = Categorical(logits=_masked_logits(logits0, mask0))
+        dist1 = Categorical(logits=_masked_logits(logits1, mask1))
 
-        mask1_np = mask_table.get_slot1_mask(a0)
-        mask1_t = torch.as_tensor(mask1_np, dtype=torch.float32, device=device).unsqueeze(0)
-        a0_emb = self.action0_embed(a0_t)
-        logits1 = _masked_logits(self.slot1_head(torch.cat([ctx, a0_emb], dim=-1)), mask1_t)
-        dist1 = Categorical(logits=logits1)
-        if deterministic:
-            a1_t = torch.argmax(logits1, dim=-1)
-        else:
-            a1_t = dist1.sample()
-        a1 = int(a1_t.item())
-        logp1 = float(dist1.log_prob(a1_t).item())
-
-        return a0, a1, logp0 + logp1, value, mask0_np.copy(), mask1_np.copy()
+        joint_log_prob = dist0.log_prob(a0) + dist1.log_prob(a1)
+        joint_entropy = dist0.entropy() + dist1.entropy()
+        quantiles = self.quantile_head(ctx)
+        value_mean = quantiles.mean(dim=-1)
+        return joint_log_prob, joint_entropy, quantiles, value_mean, opp_brought_logits
 
     def evaluate_actions(
         self,
@@ -188,17 +388,11 @@ class VGCAutoregressivePolicy(nn.Module):
         a1: torch.Tensor,
         mask0: torch.Tensor,
         mask1: torch.Tensor,
+        hidden: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Batched PPO evaluation returning (joint_log_prob, joint_entropy, value)."""
-        logits0, logits1, value = self.forward_logits(obs, a0=a0)
-        assert logits1 is not None
-
-        dist0 = Categorical(logits=_masked_logits(logits0, mask0))
-        dist1 = Categorical(logits=_masked_logits(logits1, mask1))
-
-        joint_log_prob = dist0.log_prob(a0) + dist1.log_prob(a1)
-        joint_entropy = dist0.entropy() + dist1.entropy()
-        return joint_log_prob, joint_entropy, value
+        """Backward-compatible PPO evaluation returning (joint_log_prob, joint_entropy, value)."""
+        logp, ent, _, val, _ = self.evaluate_actions_full(obs, a0, a1, mask0, mask1, hidden=hidden)
+        return logp, ent, val
 
     @torch.no_grad()
     def recommend_top_k(
@@ -208,11 +402,12 @@ class VGCAutoregressivePolicy(nn.Module):
         *,
         device: torch.device,
         top_k: int = 5,
+        hidden: Optional[torch.Tensor] = None,
     ) -> list[ActionRecommendation]:
         """Compute exact Top-K joint (a0, a1) actions ranked by p(a0) * p(a1 | a0)."""
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-        ctx = self.encode_context(obs_t)
-        value = float(self.value_head(ctx).squeeze(-1).item())
+        ctx, _, _ = self.encode_with_belief(obs_t, hidden=hidden)
+        v_dist = self.predict_value_distribution(ctx)
 
         mask0_t = torch.as_tensor(mask_table.slot0_mask, dtype=torch.float32, device=device).unsqueeze(0)
         logits0 = _masked_logits(self.slot0_head(ctx), mask0_t)
@@ -222,7 +417,6 @@ class VGCAutoregressivePolicy(nn.Module):
         if not valid_a0s:
             return []
 
-        # Batch evaluate slot1 distributions for all legal a0 candidates at once
         a0_batch = torch.tensor(valid_a0s, dtype=torch.long, device=device)
         ctx_rep = ctx.expand(len(valid_a0s), -1)
         a0_embs = self.action0_embed(a0_batch)
@@ -242,7 +436,9 @@ class VGCAutoregressivePolicy(nn.Module):
                         a0=a0,
                         a1=int(a1),
                         prob=p0 * float(probs1_batch[idx, int(a1)]),
-                        value=value,
+                        value=v_dist.mean,
+                        value_std=v_dist.std,
+                        value_cvar=v_dist.cvar_20,
                     )
                 )
         recs.sort(key=lambda r: r.prob, reverse=True)
@@ -252,8 +448,12 @@ class VGCAutoregressivePolicy(nn.Module):
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
+            "schema_version": self.SCHEMA_VERSION,
             "model_config": self.config.__dict__,
             "action_dim": self.action_dim,
+            "global_dim": self.global_dim,
+            "mon_dim": self.mon_dim,
+            "obs_dim": self.obs_dim,
             "state_dict": self.state_dict(),
             "extra": extra or {},
         }
@@ -266,9 +466,33 @@ class VGCAutoregressivePolicy(nn.Module):
         device: torch.device,
     ) -> tuple["VGCAutoregressivePolicy", dict]:
         payload = torch.load(Path(path), map_location=device, weights_only=False)
-        cfg = ModelConfig(**payload["model_config"])
-        model = cls(model_config=cfg, action_dim=int(payload.get("action_dim", ACTION_DIM)))
-        model.load_state_dict(payload["state_dict"])
+        raw_cfg = dict(payload.get("model_config", {}))
+        valid_fields = set(ModelConfig.__dataclass_fields__.keys())
+        cfg = ModelConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
+        action_dim = int(payload.get("action_dim", ACTION_DIM))
+        ckpt_global = int(payload.get("global_dim", GLOBAL_DIM))
+        ckpt_mon = int(payload.get("mon_dim", MON_DIM))
+        state = payload["state_dict"]
+
+        model = cls(model_config=cfg, action_dim=action_dim, global_dim=GLOBAL_DIM, mon_dim=MON_DIM)
+        if ckpt_global == GLOBAL_DIM and ckpt_mon == MON_DIM and int(payload.get("schema_version", 1)) >= 2:
+            model.load_state_dict(state, strict=True)
+        else:
+            # Graceful migration from legacy v1 (1016-dim) checkpoints: transfer every shape-matching weight
+            cur_sd = model.state_dict()
+            transferred = 0
+            for k, v in state.items():
+                if k in cur_sd and cur_sd[k].shape == v.shape:
+                    cur_sd[k] = v
+                    transferred += 1
+            model.load_state_dict(cur_sd, strict=False)
+            logger.warning(
+                "Migrated legacy checkpoint %s (obs_dim=%s -> %s): transferred %d compatible tensors.",
+                path,
+                payload.get("obs_dim", 1016),
+                OBS_DIM,
+                transferred,
+            )
         model.to(device)
         model.eval()
         return model, payload.get("extra", {})

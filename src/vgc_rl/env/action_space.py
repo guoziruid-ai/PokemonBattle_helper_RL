@@ -39,6 +39,10 @@ def is_switch_action(action: int) -> bool:
     return 1 <= action <= 6
 
 
+def is_mega_action(action: int) -> bool:
+    return 27 <= action <= 46
+
+
 def is_tera_action(action: int) -> bool:
     return 87 <= action <= 106
 
@@ -244,7 +248,7 @@ def describe_slot_action(
         else:
             suffix = " [太晶]" if lang != "en" else " [Tera]"
     elif gimmick == 1:
-        suffix = " [超级进化]" if lang == "zh" else " [Mega]"
+        suffix = " [超级进化]" if lang == "zh" else (" [Mega]" if lang == "en" else " [超级进化/Mega]")
 
     if target_code == 0:
         return f"{move_name}{suffix}"

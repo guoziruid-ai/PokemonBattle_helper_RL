@@ -35,6 +35,7 @@ class PokemonSnapshot:
     item_zh: Optional[str] = None
     ability_zh: Optional[str] = None
     moves_zh: list[str] = field(default_factory=list)
+    revealed: bool = True
 
 
 @dataclass
@@ -72,6 +73,13 @@ class OpponentResponseCandidate:
     description_en: str = ""
     short_label_zh: str = ""
     short_label_en: str = ""
+    # Risk-aware stochastic & game-theory summary (v1.2+)
+    cvar_20_score: float = 0.0
+    volatility: float = 0.0
+    adaptive_risk_score: float = 0.0
+    nash_prob: float = 0.0
+    is_dominated: bool = False
+    dominated_by: Optional[int] = None
 
 
 @dataclass
@@ -89,6 +97,18 @@ class OutcomeBranch:
     summary: str
     summary_zh: str = ""
     summary_en: str = ""
+    # Stochastic RNG metrics (v1.2+ / v1.3+)
+    cvar_20: float = 0.0
+    std_advantage: float = 0.0
+    ko_prob: float = 0.0
+    upside_p90: float = 0.0
+    miss_rate: float = 0.0
+    crit_rate: float = 0.0
+    flinch_para_rate: float = 0.0
+    roll_p10: float = 0.0
+    roll_p90: float = 0.0
+    rng_note_zh: str = ""
+    rng_note_en: str = ""
 
 
 @dataclass
@@ -111,6 +131,15 @@ class CandidateDecision:
     description_en: str = ""
     short_label_zh: str = ""
     short_label_en: str = ""
+    # Risk-aware stochastic & game-theory summary (v1.2+ / v1.3+)
+    cvar_20_score: float = 0.0
+    volatility: float = 0.0
+    adaptive_risk_score: float = 0.0
+    nash_prob: float = 0.0
+    maxmin_value: float = 0.0
+    nash_ev: float = 0.0
+    is_dominated: bool = False
+    dominated_by: Optional[int] = None
 
 
 @dataclass
@@ -123,6 +152,25 @@ class ActualTurnOutcome:
     opp_hp_delta_actual: float
     events: list[str] = field(default_factory=list)
     events_en: list[str] = field(default_factory=list)
+    # Detailed both-sides execution & real Showdown RNG events (v1.3+)
+    opp_action_zh: str = ""
+    opp_action_en: str = ""
+    opp_strategy_zh: str = ""
+    opp_strategy_en: str = ""
+    my_strategy_zh: str = ""
+    my_strategy_en: str = ""
+    action_order_zh: list[str] = field(default_factory=list)
+    action_order_en: list[str] = field(default_factory=list)
+    rng_events_zh: list[str] = field(default_factory=list)
+    rng_events_en: list[str] = field(default_factory=list)
+    rng_summary_zh: str = ""
+    rng_summary_en: str = ""
+    my_events_zh: list[str] = field(default_factory=list)
+    my_events_en: list[str] = field(default_factory=list)
+    opp_events_zh: list[str] = field(default_factory=list)
+    opp_events_en: list[str] = field(default_factory=list)
+    field_events_zh: list[str] = field(default_factory=list)
+    field_events_en: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -155,6 +203,18 @@ class DecisionRecord:
     audit: Optional[DecisionAudit] = None
     chosen_description_zh: str = ""
     chosen_description_en: str = ""
+    # Distributional critic, belief, game-theory & reasoning trace (v1.2+ / v1.3+)
+    value_std: float = 0.0
+    value_cvar_20: float = 0.0
+    risk_regime: str = "Balanced"
+    opp_brought_belief: dict[str, float] = field(default_factory=dict)
+    game_theory: Optional[dict[str, Any]] = None
+    reasoning_steps_zh: list[str] = field(default_factory=list)
+    reasoning_steps_en: list[str] = field(default_factory=list)
+    speed_analysis_zh: list[str] = field(default_factory=list)
+    speed_analysis_en: list[str] = field(default_factory=list)
+    rng_forecast_zh: list[str] = field(default_factory=list)
+    rng_forecast_en: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -200,6 +260,8 @@ class BattleResultSummary:
     turning_points: list[TurningPoint] = field(default_factory=list)
     p1_brought_zh: list[str] = field(default_factory=list)
     p2_revealed_zh: list[str] = field(default_factory=list)
+    p2_leads: list[str] = field(default_factory=list)
+    p2_leads_zh: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -280,6 +342,14 @@ class BattleAnalysisDocument:
                         description_en=c.get("description_en", ""),
                         short_label_zh=c.get("short_label_zh", ""),
                         short_label_en=c.get("short_label_en", ""),
+                        cvar_20_score=float(c.get("cvar_20_score", 0.0)),
+                        volatility=float(c.get("volatility", 0.0)),
+                        adaptive_risk_score=float(c.get("adaptive_risk_score", 0.0)),
+                        nash_prob=float(c.get("nash_prob", 0.0)),
+                        maxmin_value=float(c.get("maxmin_value", 0.0)),
+                        nash_ev=float(c.get("nash_ev", 0.0)),
+                        is_dominated=bool(c.get("is_dominated", False)),
+                        dominated_by=c.get("dominated_by"),
                     )
                 )
             act_raw = dec.get("actual_outcome")
@@ -293,6 +363,24 @@ class BattleAnalysisDocument:
                     opp_hp_delta_actual=float(act_raw["opp_hp_delta_actual"]),
                     events=list(act_raw.get("events", [])),
                     events_en=list(act_raw.get("events_en", [])),
+                    opp_action_zh=str(act_raw.get("opp_action_zh", "")),
+                    opp_action_en=str(act_raw.get("opp_action_en", "")),
+                    opp_strategy_zh=str(act_raw.get("opp_strategy_zh", "")),
+                    opp_strategy_en=str(act_raw.get("opp_strategy_en", "")),
+                    my_strategy_zh=str(act_raw.get("my_strategy_zh", "")),
+                    my_strategy_en=str(act_raw.get("my_strategy_en", "")),
+                    action_order_zh=list(act_raw.get("action_order_zh", [])),
+                    action_order_en=list(act_raw.get("action_order_en", [])),
+                    rng_events_zh=list(act_raw.get("rng_events_zh", [])),
+                    rng_events_en=list(act_raw.get("rng_events_en", [])),
+                    rng_summary_zh=str(act_raw.get("rng_summary_zh", "")),
+                    rng_summary_en=str(act_raw.get("rng_summary_en", "")),
+                    my_events_zh=list(act_raw.get("my_events_zh", [])),
+                    my_events_en=list(act_raw.get("my_events_en", [])),
+                    opp_events_zh=list(act_raw.get("opp_events_zh", [])),
+                    opp_events_en=list(act_raw.get("opp_events_en", [])),
+                    field_events_zh=list(act_raw.get("field_events_zh", [])),
+                    field_events_en=list(act_raw.get("field_events_en", [])),
                 )
                 if act_raw
                 else None
@@ -319,6 +407,17 @@ class BattleAnalysisDocument:
                     audit=audit,
                     chosen_description_zh=dec.get("chosen_description_zh", ""),
                     chosen_description_en=dec.get("chosen_description_en", ""),
+                    value_std=float(dec.get("value_std", 0.0)),
+                    value_cvar_20=float(dec.get("value_cvar_20", 0.0)),
+                    risk_regime=str(dec.get("risk_regime", "Balanced")),
+                    opp_brought_belief=dict(dec.get("opp_brought_belief", {})),
+                    game_theory=dec.get("game_theory"),
+                    reasoning_steps_zh=list(dec.get("reasoning_steps_zh", [])),
+                    reasoning_steps_en=list(dec.get("reasoning_steps_en", [])),
+                    speed_analysis_zh=list(dec.get("speed_analysis_zh", [])),
+                    speed_analysis_en=list(dec.get("speed_analysis_en", [])),
+                    rng_forecast_zh=list(dec.get("rng_forecast_zh", [])),
+                    rng_forecast_en=list(dec.get("rng_forecast_en", [])),
                 )
             )
 
@@ -338,6 +437,8 @@ class BattleAnalysisDocument:
             turning_points=[TurningPoint(**tp) for tp in res_raw.get("turning_points", [])],
             p1_brought_zh=list(res_raw.get("p1_brought_zh", [])),
             p2_revealed_zh=list(res_raw.get("p2_revealed_zh", [])),
+            p2_leads=list(res_raw.get("p2_leads", [])),
+            p2_leads_zh=list(res_raw.get("p2_leads_zh", [])),
         )
 
         return cls(

@@ -1,4 +1,4 @@
-"""Instrumented RL player that records full decision traces, counterfactuals, and actual events."""
+"""Instrumented RL player that records full decision traces, stochastic counterfactuals, and beliefs."""
 
 from __future__ import annotations
 
@@ -17,9 +17,10 @@ from poke_env.environment.doubles_env import DoublesEnv
 from poke_env.player.battle_order import BattleOrder
 
 from vgc_rl.agents.heuristics import HeuristicVGCPlayer
-from vgc_rl.agents.network import VGCAutoregressivePolicy, _masked_logits
+from vgc_rl.agents.network import VGCAutoregressivePolicy, ValueDistribution, _masked_logits
 from vgc_rl.agents.rl_player import RLVGCPlayer
-from vgc_rl.analysis.outcome_projector import VGCOutcomeProjector
+from vgc_rl.analysis.outcome_projector import VGCOutcomeProjector, compute_adaptive_risk_score
+from vgc_rl.analysis.protocol_trace import build_reasoning_trace, extract_turn_execution_and_rng
 from vgc_rl.analysis.schema import (
     ActualTurnOutcome,
     BattleAnalysisDocument,
@@ -50,11 +51,17 @@ from vgc_rl.i18n import (
     tr_status,
     tr_weather,
 )
-from vgc_rl.vgc_mechanics import get_defensive_types, get_effective_tera_type
+from vgc_rl.vgc_mechanics import (
+    VGC_BROUGHT_TEAM_SIZE,
+    get_defensive_types,
+    get_effective_tera_type,
+    get_merged_opponent_roster,
+    get_revealed_opponent_mons,
+    is_opponent_mon_revealed,
+)
 
 
 def _value_to_win_prob(value: float) -> float:
-    # Smooth logistic calibration mapping PPO value (~[-2.5, +2.5]) into [0, 1]
     return float(1.0 / (1.0 + math.exp(-np.clip(value * 1.15, -15.0, 15.0))))
 
 
@@ -62,6 +69,9 @@ def _snapshot_pokemon(
     mon: Pokemon,
     active_pair: list[Optional[Pokemon]],
     battle: DoubleBattle,
+    *,
+    is_own: bool = True,
+    ots_mode: Optional[bool] = None,
 ) -> PokemonSnapshot:
     active_slot: Optional[int] = None
     for idx, act in enumerate(active_pair):
@@ -69,33 +79,52 @@ def _snapshot_pokemon(
             active_slot = idx
             break
 
+    revealed = True if is_own else is_opponent_mon_revealed(mon, battle)
+    mask_cts_unrev = (not is_own) and (ots_mode is False) and (not revealed)
+    if mon.fainted:
+        hp_frac = 0.0
+    elif (not is_own) and (not revealed):
+        hp_frac = 1.0
+    else:
+        hp_frac = float(np.clip(mon.current_hp_fraction, 0.0, 1.0))
+
     sp_zh, sp_en = get_species_pair(mon.species)
     dt1, dt2 = get_defensive_types(mon, battle=battle)
     raw_types = [t for t in (dt1, dt2) if t is not None]
     types_en = [get_type_pair(t.name)[1] for t in raw_types]
     types_zh = [get_type_pair(t.name)[0] for t in raw_types]
 
-    tera_t = get_effective_tera_type(mon, battle)
-    tera_en = get_type_pair(tera_t.name)[1] if tera_t is not None else None
-    tera_zh = get_type_pair(tera_t.name)[0] if tera_t is not None else None
+    if mask_cts_unrev:
+        tera_en = None
+        tera_zh = None
+        boosts: dict[str, int] = {}
+        item_zh, item_en = None, None
+        ab_zh, ab_en = None, None
+        st_en, st_zh = None, None
+        moves_en: list[str] = []
+        moves_zh: list[str] = []
+    else:
+        tera_t = get_effective_tera_type(mon, battle)
+        tera_en = get_type_pair(tera_t.name)[1] if tera_t is not None else None
+        tera_zh = get_type_pair(tera_t.name)[0] if tera_t is not None else None
 
-    boosts = {k: int(v) for k, v in (mon.boosts or {}).items() if v != 0}
-    raw_item = None if (mon.item is None or mon.item == "unknown_item") else str(mon.item)
-    item_zh, item_en = get_item_pair(raw_item) if raw_item else (None, None)
-    ab_zh, ab_en = get_ability_pair(mon.ability) if mon.ability else (None, None)
+        boosts = {k: int(v) for k, v in (mon.boosts or {}).items() if v != 0}
+        raw_item = None if (mon.item is None or mon.item == "unknown_item") else str(mon.item)
+        item_zh, item_en = get_item_pair(raw_item) if raw_item else (None, None)
+        ab_zh, ab_en = get_ability_pair(mon.ability) if mon.ability else (None, None)
 
-    st_en = tr_status(mon.status.name, "en") if mon.status is not None else None
-    st_zh = tr_status(mon.status.name, "zh") if mon.status is not None else None
+        st_en = tr_status(mon.status.name, "en") if mon.status is not None else None
+        st_zh = tr_status(mon.status.name, "zh") if mon.status is not None else None
 
-    mvs_raw = [m.id for m in list(mon.moves.values())[:4]]
-    moves_en = [get_move_pair(m)[1] for m in mvs_raw]
-    moves_zh = [get_move_pair(m)[0] for m in mvs_raw]
+        mvs_raw = [m.id for m in list(mon.moves.values())[:4]]
+        moves_en = [get_move_pair(m)[1] for m in mvs_raw]
+        moves_zh = [get_move_pair(m)[0] for m in mvs_raw]
 
     return PokemonSnapshot(
         species=sp_en,
         base_species=mon.base_species,
         species_zh=sp_zh,
-        hp_fraction=0.0 if mon.fainted else float(np.clip(mon.current_hp_fraction, 0.0, 1.0)),
+        hp_fraction=hp_frac,
         fainted=bool(mon.fainted),
         active_slot=active_slot,
         selected_in_teampreview=bool(mon.selected_in_teampreview),
@@ -113,43 +142,45 @@ def _snapshot_pokemon(
         ability_zh=ab_zh,
         moves=moves_en,
         moves_zh=moves_zh,
+        revealed=revealed,
     )
 
 
-def snapshot_battle(battle: DoubleBattle) -> BoardSnapshot:
+def snapshot_battle(battle: DoubleBattle, *, ots_mode: Optional[bool] = None) -> BoardSnapshot:
     my_active_raw = list(battle.active_pokemon)
     opp_active_raw = list(battle.opponent_active_pokemon)
 
-    my_team_snaps = [_snapshot_pokemon(m, my_active_raw, battle) for m in list(battle.team.values())[:6]]
+    my_team_snaps = [_snapshot_pokemon(m, my_active_raw, battle, is_own=True, ots_mode=ots_mode) for m in list(battle.team.values())[:6]]
 
-    # Merge opponent teampreview roster with live opponent_team state
-    opp_by_species: dict[str, Pokemon] = {}
-    for m in battle.teampreview_opponent_team:
-        opp_by_species[m.base_species] = m
-    for m in battle.opponent_team.values():
-        opp_by_species[m.base_species] = m
-    opp_team_snaps = [_snapshot_pokemon(m, opp_active_raw, battle) for m in list(opp_by_species.values())[:6]]
+    # Merge opponent teampreview roster with live/OTS opponent_team keyed by base_species
+    opp_merged = get_merged_opponent_roster(battle)
+    opp_team_snaps = [_snapshot_pokemon(m, opp_active_raw, battle, is_own=False, ots_mode=ots_mode) for m in opp_merged[:6]]
 
-    my_active_snaps = [_snapshot_pokemon(m, my_active_raw, battle) if m is not None else None for m in my_active_raw]
-    opp_active_snaps = [_snapshot_pokemon(m, opp_active_raw, battle) if m is not None else None for m in opp_active_raw]
+    my_active_snaps = [_snapshot_pokemon(m, my_active_raw, battle, is_own=True, ots_mode=ots_mode) if m is not None else None for m in my_active_raw]
+    opp_active_snaps = [_snapshot_pokemon(m, opp_active_raw, battle, is_own=False, ots_mode=ots_mode) if m is not None else None for m in opp_active_raw]
 
     if battle.teampreview:
-        my_alive = 4
-        opp_alive = 4
-        my_hp = 4.0
-        opp_hp = 4.0
+        my_alive = VGC_BROUGHT_TEAM_SIZE
+        opp_alive = VGC_BROUGHT_TEAM_SIZE
+        my_hp = float(VGC_BROUGHT_TEAM_SIZE)
+        opp_hp = float(VGC_BROUGHT_TEAM_SIZE)
     else:
         my_brought = [m for m in my_team_snaps if m.selected_in_teampreview]
-        if len(my_brought) < 4:
-            my_brought = my_team_snaps[:4]
-        my_alive = sum(1 for m in my_brought if not m.fainted)
-        opp_fainted = sum(1 for m in battle.opponent_team.values() if m.fainted)
-        opp_alive = max(0, 4 - opp_fainted)
+        if len(my_brought) < VGC_BROUGHT_TEAM_SIZE:
+            my_brought = my_team_snaps[:VGC_BROUGHT_TEAM_SIZE]
+        my_alive = sum(1 for m in my_brought[:VGC_BROUGHT_TEAM_SIZE] if not m.fainted)
 
-        my_hp = sum(m.hp_fraction for m in my_brought)
-        opp_revealed_mons = list(battle.opponent_team.values())
-        opp_unrevealed = max(0, 4 - len(opp_revealed_mons))
-        opp_hp = sum(0.0 if m.fainted else float(m.current_hp_fraction) for m in opp_revealed_mons) + float(opp_unrevealed)
+        # Strictly track ONLY opponent Pokemon that have actually entered the battlefield (<=4 in VGC)
+        opp_revealed_mons = get_revealed_opponent_mons(battle)
+        opp_fainted = sum(1 for m in opp_revealed_mons if m.fainted)
+        opp_alive = max(0, VGC_BROUGHT_TEAM_SIZE - opp_fainted)
+
+        my_hp = sum(m.hp_fraction for m in my_brought[:VGC_BROUGHT_TEAM_SIZE])
+        opp_unrevealed = max(0, VGC_BROUGHT_TEAM_SIZE - len(opp_revealed_mons))
+        opp_hp = (
+            sum(0.0 if m.fainted else float(np.clip(m.current_hp_fraction, 0.0, 1.0)) for m in opp_revealed_mons)
+            + float(opp_unrevealed)
+        )
 
     return BoardSnapshot(
         turn=int(battle.turn),
@@ -219,16 +250,16 @@ def _diff_board_events(before: BoardSnapshot, after: BoardSnapshot) -> tuple[lis
             continue
         nm_zh = am.species_zh or am.species
         nm_en = am.species
+        if not bm.revealed and am.revealed:
+            ev_zh.append(f"对手派上 {nm_zh} (当前血量 {int(am.hp_fraction*100)}%)")
+            ev_en.append(f"Opp sent out {nm_en} ({int(am.hp_fraction*100)}% HP)")
         if not bm.is_terastallized and am.is_terastallized:
             ev_zh.append(f"对手 {nm_zh} 触发太晶化 ({am.tera_type_zh or am.tera_type or '太晶'})")
             ev_en.append(f"Opp {nm_en} Terastallized ({am.tera_type or 'Tera'})")
         if not bm.fainted and am.fainted:
             ev_zh.append(f"对手 {nm_zh} 濒死倒下")
             ev_en.append(f"Opp {nm_en} fainted")
-        elif bm.hp_fraction == 0.0 and not bm.fainted and am.hp_fraction > 0.0:
-            ev_zh.append(f"对手派上 {nm_zh} (当前血量 {int(am.hp_fraction*100)}%)")
-            ev_en.append(f"Opp sent out {nm_en} ({int(am.hp_fraction*100)}% HP)")
-        elif abs(am.hp_fraction - bm.hp_fraction) >= 0.03:
+        elif bm.revealed and am.revealed and abs(am.hp_fraction - bm.hp_fraction) >= 0.03:
             delta_pct = int(round((am.hp_fraction - bm.hp_fraction) * 100))
             ev_zh.append(f"对手 {nm_zh} 血量 {int(bm.hp_fraction*100)}% → {int(am.hp_fraction*100)}% ({delta_pct:+d}%)")
             ev_en.append(f"Opp {nm_en} HP {int(bm.hp_fraction*100)}% -> {int(am.hp_fraction*100)}% ({delta_pct:+d}%)")
@@ -257,7 +288,7 @@ def _diff_board_events(before: BoardSnapshot, after: BoardSnapshot) -> tuple[lis
 
 
 class AnalyzingRLVGCPlayer(RLVGCPlayer):
-    """RLVGCPlayer instrumented to capture full battle decision traces and rationality audits."""
+    """RLVGCPlayer instrumented to capture full battle traces, recurrent beliefs, and RNG audits."""
 
     def __init__(
         self,
@@ -288,14 +319,37 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
         self.records: list[DecisionRecord] = []
         self._last_battle: Optional[DoubleBattle] = None
         self._chosen_teampreview_species: list[str] = []
+        self._p2_leads_order: list[str] = []
+        self._p2_seen_order: list[str] = []
+        self._replay_cursor: int = 0
+
+    def _track_opponent_appearances(self, battle: DoubleBattle) -> None:
+        if battle.teampreview:
+            return
+        for act in battle.opponent_active_pokemon:
+            if act is None:
+                continue
+            bkey = (act.base_species or act.species).lower()
+            if bkey and bkey not in self._p2_seen_order and len(self._p2_seen_order) < VGC_BROUGHT_TEAM_SIZE:
+                self._p2_seen_order.append(bkey)
+            if battle.turn == 1 and bkey and bkey not in self._p2_leads_order and len(self._p2_leads_order) < 2:
+                self._p2_leads_order.append(bkey)
+        for mon in get_revealed_opponent_mons(battle):
+            bkey = (mon.base_species or mon.species).lower()
+            if bkey and bkey not in self._p2_seen_order and len(self._p2_seen_order) < VGC_BROUGHT_TEAM_SIZE:
+                self._p2_seen_order.append(bkey)
 
     @torch.no_grad()
     def _evaluate_policy_distribution(
-        self, obs: np.ndarray, mask_table: JointMaskTable
-    ) -> tuple[float, np.ndarray, dict[int, np.ndarray], float, float]:
+        self,
+        obs: np.ndarray,
+        mask_table: JointMaskTable,
+        hidden: Optional[torch.Tensor],
+    ) -> tuple[ValueDistribution, np.ndarray, dict[int, np.ndarray], float, float, torch.Tensor, np.ndarray]:
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
-        ctx = self.policy.encode_context(obs_t)
-        value = float(self.policy.value_head(ctx).squeeze(-1).item())
+        ctx, next_hidden, opp_brought_logits = self.policy.encode_with_belief(obs_t, hidden=hidden)
+        v_dist = self.policy.predict_value_distribution(ctx)
+        opp_brought_probs = torch.sigmoid(opp_brought_logits).squeeze(0).cpu().numpy()
 
         m0_t = torch.as_tensor(mask_table.slot0_mask, dtype=torch.float32, device=self.device).unsqueeze(0)
         logits0 = _masked_logits(self.policy.slot0_head(ctx), m0_t)
@@ -319,17 +373,20 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             p1_nz = p1[p1 > 1e-12]
             cond_ent1 += float(probs0[a0]) * float(-np.sum(p1_nz * np.log(p1_nz)))
 
-        return value, probs0, probs1_map, ent0, cond_ent1
+        return v_dist, probs0, probs1_map, ent0, cond_ent1, next_hidden.detach(), opp_brought_probs
 
     def _close_previous_record(self, battle: DoubleBattle) -> None:
+        self._track_opponent_appearances(battle)
         if not self.records or self.records[-1].actual_outcome is not None:
             return
         prev = self.records[-1]
         snap_after = snapshot_battle(battle)
         obs_after = self.encoder.encode(battle)
+        h = self._get_hidden(battle, reset=False)
         with torch.no_grad():
             obs_t = torch.as_tensor(obs_after, dtype=torch.float32, device=self.device).unsqueeze(0)
-            val_after = float(self.policy.value_head(self.policy.encode_context(obs_t)).squeeze(-1).item())
+            ctx_after = self.policy.encode_context(obs_t, hidden=h)
+            val_after = float(self.policy.value_head(ctx_after).squeeze(-1).item())
 
         if battle.finished:
             win_prob_after = 1.0 if battle.won else 0.0
@@ -338,6 +395,8 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             win_prob_after = _value_to_win_prob(val_after)
 
         ev_zh, ev_en = _diff_board_events(prev.board_before, snap_after)
+        proto_trace = extract_turn_execution_and_rng(battle, self._replay_cursor)
+        self._replay_cursor = len(getattr(battle, "_replay_data", []) or [])
         prev.actual_outcome = ActualTurnOutcome(
             board_after=snap_after,
             value_after=val_after,
@@ -347,6 +406,18 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             opp_hp_delta_actual=snap_after.opp_total_hp - prev.board_before.opp_total_hp,
             events=ev_zh,
             events_en=ev_en,
+            opp_action_zh=proto_trace["opp_action_zh"],
+            opp_action_en=proto_trace["opp_action_en"],
+            opp_strategy_zh=proto_trace["opp_strategy_zh"],
+            opp_strategy_en=proto_trace["opp_strategy_en"],
+            my_strategy_zh=proto_trace["my_strategy_zh"],
+            my_strategy_en=proto_trace["my_strategy_en"],
+            action_order_zh=proto_trace["action_order_zh"],
+            action_order_en=proto_trace["action_order_en"],
+            rng_events_zh=proto_trace["rng_events_zh"],
+            rng_events_en=proto_trace["rng_events_en"],
+            rng_summary_zh=proto_trace["rng_summary_zh"],
+            rng_summary_en=proto_trace["rng_summary_en"],
         )
 
     def _record_step(
@@ -357,22 +428,28 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
         self._last_battle = battle
         self._close_previous_record(battle)
 
-        obs = self.encoder.encode(battle)
+        reset_h = phase == "teampreview_leads"
+        h_in = self._get_hidden(battle, reset=reset_h)
+        obs, belief = self.encoder.encode_with_belief(battle)
         mask_table = compute_joint_mask_table(battle)
-        value, probs0, probs1_map, ent0, ent1 = self._evaluate_policy_distribution(obs, mask_table)
+
+        v_dist, probs0, probs1_map, ent0, ent1, next_hidden, nn_opp_probs = self._evaluate_policy_distribution(
+            obs, mask_table, hidden=h_in
+        )
+        value = v_dist.mean
+        win_prob = _value_to_win_prob(value)
         joint_ent = ent0 + ent1
 
-        # Select actual action via policy
-        a0, a1, _, _, _, _ = self.policy.act(
-            obs, mask_table, device=self.device, deterministic=self.deterministic
+        # Select actual action via policy (updating recurrent hidden state!)
+        act_res = self.policy.act_with_belief(
+            obs, mask_table, device=self.device, hidden=h_in, deterministic=self.deterministic
         )
-        chosen_pair = (a0, a1)
+        self._set_hidden(battle, next_hidden)
+        chosen_pair = (int(act_res["a0"]), int(act_res["a1"]))
 
-        # Compute heuristic reference action
         heur_arr = self._heuristic_ref.select_action(battle)
         heur_pair = (int(heur_arr[0]), int(heur_arr[1]))
 
-        # Build joint ranked candidate list
         scored_pairs: list[tuple[float, tuple[int, int], float, float]] = []
         for ca0, ca1 in mask_table.valid_pairs:
             p0 = float(probs0[ca0])
@@ -382,7 +459,6 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
 
         selected_entries = scored_pairs[: self.top_k]
         selected_set = {e[1] for e in selected_entries}
-        # Guarantee chosen action & heuristic action appear in candidate comparison table
         for must_pair in (chosen_pair, heur_pair):
             if must_pair not in selected_set:
                 found = next((e for e in scored_pairs if e[1] == must_pair), None)
@@ -431,8 +507,43 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             candidates,
             joint_entropy=joint_ent,
             heuristic_best_action=heur_pair,
+            win_prob=win_prob,
+            value_std=v_dist.std,
+            lookahead_depth=2,
+            top_m_opp=5,
         )
+        gt = self.projector.last_game_theory
 
+        # Blend analytical Bayesian belief with neural auxiliary belief for diagnostic trace
+        opp_belief_map: dict[str, float] = {}
+        for idx, opp_mon in enumerate(belief.opp_roster[:6]):
+            key = (opp_mon.base_species or opp_mon.species).lower()
+            ob = belief.opp_beliefs.get(key)
+            sp_en = tr_species(opp_mon.species, "en")
+            if ob is not None:
+                if ob.revealed:
+                    opp_belief_map[sp_en] = 1.0
+                elif ob.eliminated:
+                    opp_belief_map[sp_en] = 0.0
+                else:
+                    nn_p = float(nn_opp_probs[idx]) if idx < len(nn_opp_probs) else ob.brought_prob
+                    opp_belief_map[sp_en] = float(np.clip(0.65 * ob.brought_prob + 0.35 * nn_p, 0.0, 1.0))
+
+        _, risk_regime = compute_adaptive_risk_score(0.0, 0.0, 0.0, win_prob)
+        reasoning = build_reasoning_trace(
+            battle,
+            belief=belief,
+            value_mean=value,
+            value_std=v_dist.std,
+            value_cvar=v_dist.cvar_20,
+            win_prob=win_prob,
+            risk_regime=risk_regime,
+            joint_entropy=joint_ent,
+            candidates=candidates,
+            opp_responses=opp_resps,
+            game_theory=gt,
+            audit=audit,
+        )
         chosen_prob = next((c.policy_prob for c in candidates if c.is_chosen), 0.0)
         record = DecisionRecord(
             step_index=len(self.records),
@@ -440,7 +551,7 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             phase=phase,
             board_before=snapshot_battle(battle),
             value_before=value,
-            win_prob_before=_value_to_win_prob(value),
+            win_prob_before=win_prob,
             slot0_entropy=ent0,
             slot1_entropy=ent1,
             joint_entropy=joint_ent,
@@ -453,12 +564,26 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
             candidates=candidates,
             actual_outcome=None,
             audit=audit,
+            value_std=v_dist.std,
+            value_cvar_20=v_dist.cvar_20,
+            risk_regime=risk_regime,
+            opp_brought_belief=opp_belief_map,
+            game_theory=gt,
+            reasoning_steps_zh=reasoning["reasoning_steps_zh"],
+            reasoning_steps_en=reasoning["reasoning_steps_en"],
+            speed_analysis_zh=reasoning["speed_analysis_zh"],
+            speed_analysis_en=reasoning["speed_analysis_en"],
+            rng_forecast_zh=reasoning["rng_forecast_zh"],
+            rng_forecast_en=reasoning["rng_forecast_en"],
         )
         self.records.append(record)
+        self._replay_cursor = len(getattr(battle, "_replay_data", []) or [])
         return chosen_pair
 
     def teampreview(self, battle: AbstractBattle) -> str:
         assert isinstance(battle, DoubleBattle)
+        self._p2_leads_order = []
+        self._p2_seen_order = []
         team_list = list(battle.team.values())
         for mon in team_list:
             mon._selected_in_teampreview = False
@@ -505,11 +630,9 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
         avg_regret = float(np.mean(regrets)) if regrets else 0.0
         avg_entropy = float(np.mean(entropies)) if entropies else 0.0
 
-        # Rationality score in [0, 100]: rewards low regret and few blunders/suboptimal turns
         blunder_pen = 12.0 * tag_counts.get("Blunder", 0) + 5.0 * tag_counts.get("Suboptimal", 0)
         rationality = float(np.clip(100.0 - avg_regret * 55.0 - blunder_pen / max(1, len(audits)) * 3.0, 0.0, 100.0))
 
-        # Identify top turning points by |delta win_prob|
         tps: list[TurningPoint] = []
         for r in self.records:
             if r.actual_outcome is None or r.phase.startswith("teampreview"):
@@ -540,10 +663,25 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
         p1_brought_raw = list(self._chosen_teampreview_species) or [
             m.species for m in battle.team.values() if m.selected_in_teampreview
         ]
-        p2_revealed_raw = [m.species for m in battle.opponent_team.values()]
+
+        # Canonical P2 roster (resolves OTS forms like Urshifu-Rapid-Strike instead of masked Urshifu-*)
+        p2_roster_mons = get_merged_opponent_roster(battle)
+        p2_by_base = {(m.base_species or m.species).lower(): m.species for m in p2_roster_mons}
+
+        # Strictly <=4 opponent Pokemon that actually appeared on the battlefield, ordered Leads -> Back
+        p2_revealed_mons = get_revealed_opponent_mons(battle)
+        for m in p2_revealed_mons:
+            bkey = (m.base_species or m.species).lower()
+            p2_by_base[bkey] = m.species
+            if bkey not in self._p2_seen_order and len(self._p2_seen_order) < VGC_BROUGHT_TEAM_SIZE:
+                self._p2_seen_order.append(bkey)
+
+        p2_leads_raw = [p2_by_base[k] for k in self._p2_leads_order[:2] if k in p2_by_base]
+        ordered_seen_keys = list(dict.fromkeys(self._p2_leads_order[:2] + self._p2_seen_order))[:VGC_BROUGHT_TEAM_SIZE]
+        p2_revealed_raw = [p2_by_base[k] for k in ordered_seen_keys if k in p2_by_base]
 
         p1_roster_raw = [m.species for m in battle.team.values()]
-        p2_roster_raw = [m.species for m in battle.teampreview_opponent_team] or p2_revealed_raw
+        p2_roster_raw = [m.species for m in p2_roster_mons] or p2_revealed_raw
 
         p1_en_team = p1_team_name.split("(")[0].strip() if "(" in p1_team_name else p1_team_name
         p1_zh_team = p1_team_name.split("(")[1].rstrip(")").strip() if "(" in p1_team_name else p1_team_name
@@ -552,13 +690,13 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
 
         winner = "P1" if battle.won else ("P2" if battle.lost else "Tie")
         return BattleAnalysisDocument(
-            schema_version="1.1",
+            schema_version="1.3",
             battle_id=battle.battle_tag,
             battle_format=battle.format or self.format,
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             p1_meta=PlayerSummary(
                 name=self.username,
-                agent_type="RLVGCPlayer (Autoregressive Entity-Transformer)",
+                agent_type="RLVGCPlayer (Recurrent Distributional CTDE Entity-Transformer)",
                 checkpoint=self.checkpoint_path,
                 team_id=p1_team_id,
                 team_name=p1_team_name,
@@ -587,6 +725,8 @@ class AnalyzingRLVGCPlayer(RLVGCPlayer):
                 p1_brought_zh=[tr_species(s, "zh") for s in p1_brought_raw],
                 p2_revealed=[tr_species(s, "en") for s in p2_revealed_raw],
                 p2_revealed_zh=[tr_species(s, "zh") for s in p2_revealed_raw],
+                p2_leads=[tr_species(s, "en") for s in p2_leads_raw],
+                p2_leads_zh=[tr_species(s, "zh") for s in p2_leads_raw],
                 rationality_score=rationality,
                 avg_regret=avg_regret,
                 avg_entropy=avg_entropy,

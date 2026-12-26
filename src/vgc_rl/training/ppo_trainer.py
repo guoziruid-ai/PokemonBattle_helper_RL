@@ -1,4 +1,18 @@
-"""Maskable Autoregressive PPO trainer supporting Heuristic, Random, and Self-Play FSP."""
+"""Recurrent Belief, Distributional Quantile, CTDE Maskable Autoregressive PPO Trainer.
+
+Specifically engineered for Gen 9 VGC Doubles stochasticity and partial observability:
+1. Recurrent Belief State (GRU) carried across battle turns within each episode.
+2. Distributional Quantile Critic trained with QR-DQN Quantile Huber Loss (+ mean stabilizer)
+   to model high-variance Pokémon RNG outcomes (damage rolls, misses, crits, flinches).
+3. Centralized Training, Decentralized Execution (CTDE): uses privileged opponent ground-truth
+   4-of-6 team selections from `battle2` to supervise the Auxiliary Opponent-Brought Belief Head
+   via BCE loss, while executing purely from partial observations at inference.
+4. CTS Observability Domain Randomization (`cts_dropout_prob`): randomly masks unrevealed
+   opponent moves/items/abilities/Tera during episodes so the policy generalizes to both
+   Open Team Sheet (OTS) and Closed Team Sheet (CTS) battles.
+5. Self-Play FSP Snapshot League + Tactical Heuristic Mix to prevent exploitability in
+   simultaneous-move VGC mind-games.
+"""
 
 from __future__ import annotations
 
@@ -11,15 +25,19 @@ from typing import Optional
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from poke_env.battle.double_battle import DoubleBattle
 from poke_env.ps_client import ServerConfiguration
 
 from vgc_rl.agents.heuristics import HeuristicVGCPlayer, RandomVGCPlayer
-from vgc_rl.agents.network import VGCAutoregressivePolicy
+from vgc_rl.agents.network import VGCAutoregressivePolicy, quantile_huber_loss
 from vgc_rl.config import EnvConfig, ModelConfig, PPOConfig, resolve_device
 from vgc_rl.env.action_space import ACTION_DIM
+from vgc_rl.env.observation import NUM_SLOTS_PER_SIDE
 from vgc_rl.env.vgc_env import VGCDoublesEnv
 from vgc_rl.teams import PoolTeamBuilder, TeamPool
+from vgc_rl.vgc_mechanics import get_merged_opponent_roster
 
 
 @dataclass
@@ -30,6 +48,7 @@ class EpisodeMetrics:
     total_reward: float
     won: bool
     opponent_kind: str
+    cts_masked: bool = False
 
 
 @dataclass
@@ -42,13 +61,41 @@ class UpdateMetrics:
     recent_win_rate: float
     mean_episode_reward: float
     batch_transitions: int
+    belief_loss: float = 0.0
+    mean_value_std: float = 0.0
+
+
+def _extract_privileged_opp_brought_target(
+    own_battle: DoubleBattle,
+    opp_battle: DoubleBattle,
+) -> tuple[np.ndarray, float]:
+    """CTDE privileged label: which 4 of `own_battle`'s 6 opponent roster slots did `opp_battle` actually bring?"""
+    target = np.zeros(NUM_SLOTS_PER_SIDE, dtype=np.float32)
+    if own_battle.teampreview or opp_battle.teampreview:
+        return target, 0.0
+
+    opp_brought_bases = {
+        (m.base_species or m.species).lower()
+        for m in opp_battle.team.values()
+        if m.selected_in_teampreview
+    }
+    if len(opp_brought_bases) < 4:
+        return target, 0.0
+
+    opp_roster = get_merged_opponent_roster(own_battle)
+    for idx, mon in enumerate(opp_roster[:NUM_SLOTS_PER_SIDE]):
+        key = (mon.base_species or mon.species).lower()
+        if key in opp_brought_bases:
+            target[idx] = 1.0
+    return target, 1.0
 
 
 class _TrajectoryBuffer:
-    """Stores completed trajectories with GAE returns and advantages."""
+    """Stores completed recurrent trajectories with GAE returns, hidden states, and CTDE labels."""
 
     def __init__(self) -> None:
         self.obs: list[np.ndarray] = []
+        self.hidden: list[np.ndarray] = []
         self.a0: list[int] = []
         self.a1: list[int] = []
         self.logp: list[float] = []
@@ -57,12 +104,15 @@ class _TrajectoryBuffer:
         self.mask1: list[np.ndarray] = []
         self.returns: list[float] = []
         self.advantages: list[float] = []
+        self.opp_brought_target: list[np.ndarray] = []
+        self.opp_brought_valid: list[float] = []
 
     def __len__(self) -> int:
         return len(self.obs)
 
     def clear(self) -> None:
         self.obs.clear()
+        self.hidden.clear()
         self.a0.clear()
         self.a1.clear()
         self.logp.clear()
@@ -71,6 +121,8 @@ class _TrajectoryBuffer:
         self.mask1.clear()
         self.returns.clear()
         self.advantages.clear()
+        self.opp_brought_target.clear()
+        self.opp_brought_valid.clear()
 
     def add_episode(
         self,
@@ -91,6 +143,7 @@ class _TrajectoryBuffer:
 
         for t, step in enumerate(ep_steps):
             self.obs.append(step["obs"])
+            self.hidden.append(step["hidden"])
             self.a0.append(step["a0"])
             self.a1.append(step["a1"])
             self.logp.append(step["logp"])
@@ -99,10 +152,12 @@ class _TrajectoryBuffer:
             self.mask1.append(step["mask1"])
             self.advantages.append(float(adv[t]))
             self.returns.append(float(adv[t] + step["value"]))
+            self.opp_brought_target.append(step["opp_brought_target"])
+            self.opp_brought_valid.append(float(step["opp_brought_valid"]))
 
 
 class AutoregressivePPOTrainer:
-    """End-to-end Maskable Autoregressive PPO trainer for Gen 9 VGC Doubles."""
+    """End-to-end Recurrent Distributional CTDE Autoregressive PPO trainer for Gen 9 VGC Doubles."""
 
     def __init__(
         self,
@@ -143,7 +198,6 @@ class AutoregressivePPOTrainer:
         self._rng = random.Random(self.ppo_config.seed)
         self._snapshots: list[VGCAutoregressivePolicy] = []
 
-        # Lightweight offline opponent decision helpers (do not connect separately to Showdown)
         self._heuristic_helper = HeuristicVGCPlayer(
             battle_format=self.env_config.battle_format,
             server_configuration=server_configuration,
@@ -184,7 +238,6 @@ class AutoregressivePPOTrainer:
             return "heuristic", None
         if mode == "random":
             return "random", None
-        # Self-play / FSP league mix
         r = self._rng.random()
         if r < self.ppo_config.heuristic_mix_prob:
             return "heuristic", None
@@ -194,6 +247,7 @@ class AutoregressivePPOTrainer:
 
     def collect_episode(self, episode_idx: int) -> EpisodeMetrics:
         opp_kind, opp_policy = self._choose_opponent_for_episode()
+        cts_masked = self._rng.random() < self.ppo_config.cts_dropout_prob
         obs_dict, _ = self.env.reset()
         a1_name, a2_name = self.env.possible_agents
 
@@ -201,31 +255,47 @@ class AutoregressivePPOTrainer:
         ep_steps_2: list[dict] = []
         learn_both_sides = opp_kind == "self"
 
+        h1 = self.policy.init_hidden(1, device=self.device)
+        h2 = (opp_policy or self.policy).init_hidden(1, device=self.device)
+
         self.policy.eval()
         done = False
         total_r1 = 0.0
 
         while not done:
             actions: dict[str, np.ndarray] = {}
+            battle1 = self.env.get_battle(a1_name)
+            battle2 = self.env.get_battle(a2_name)
 
             # Agent 1 (learner)
             if self.env.is_agent_to_move(a1_name):
-                obs1 = obs_dict[a1_name]["observation"]
-                mask_tbl1 = self.env.get_joint_mask_table(a1_name)
-                act0, act1, logp, val, m0, m1 = self.policy.act(
-                    obs1, mask_tbl1, device=self.device, deterministic=False
+                obs1 = (
+                    self.env.encoder.encode(battle1, mask_unrevealed_opp=True)
+                    if cts_masked
+                    else obs_dict[a1_name]["observation"]
                 )
+                mask_tbl1 = self.env.get_joint_mask_table(a1_name)
+                h1_in = h1.squeeze(0).detach().cpu().numpy().copy()
+                act_res1 = self.policy.act_with_belief(
+                    obs1, mask_tbl1, device=self.device, hidden=h1, deterministic=False
+                )
+                h1 = act_res1["next_hidden"]
+                act0, act1 = int(act_res1["a0"]), int(act_res1["a1"])
                 actions[a1_name] = np.array([act0, act1], dtype=np.int64)
+                opp_tgt1, opp_val1 = _extract_privileged_opp_brought_target(battle1, battle2)
                 ep_steps_1.append(
                     {
                         "obs": obs1.copy(),
+                        "hidden": h1_in,
                         "a0": act0,
                         "a1": act1,
-                        "logp": logp,
-                        "value": val,
-                        "mask0": m0,
-                        "mask1": m1,
+                        "logp": float(act_res1["logp"]),
+                        "value": float(act_res1["value"]),
+                        "mask0": act_res1["mask0"],
+                        "mask1": act_res1["mask1"],
                         "reward": 0.0,
+                        "opp_brought_target": opp_tgt1,
+                        "opp_brought_valid": opp_val1,
                     }
                 )
             else:
@@ -233,30 +303,40 @@ class AutoregressivePPOTrainer:
 
             # Agent 2 (opponent or mirror self-play)
             if self.env.is_agent_to_move(a2_name):
-                battle2 = self.env.get_battle(a2_name)
                 if opp_kind == "heuristic":
                     actions[a2_name] = self._heuristic_helper.select_action(battle2)
                 elif opp_kind == "random":
                     actions[a2_name] = self._random_helper.select_action(battle2)
                 else:
                     assert opp_policy is not None
-                    obs2 = obs_dict[a2_name]["observation"]
-                    mask_tbl2 = self.env.get_joint_mask_table(a2_name)
-                    b0, b1, logp2, val2, m0_2, m1_2 = opp_policy.act(
-                        obs2, mask_tbl2, device=self.device, deterministic=False
+                    obs2 = (
+                        self.env.encoder.encode(battle2, mask_unrevealed_opp=True)
+                        if cts_masked
+                        else obs_dict[a2_name]["observation"]
                     )
+                    mask_tbl2 = self.env.get_joint_mask_table(a2_name)
+                    h2_in = h2.squeeze(0).detach().cpu().numpy().copy()
+                    act_res2 = opp_policy.act_with_belief(
+                        obs2, mask_tbl2, device=self.device, hidden=h2, deterministic=False
+                    )
+                    h2 = act_res2["next_hidden"]
+                    b0, b1 = int(act_res2["a0"]), int(act_res2["a1"])
                     actions[a2_name] = np.array([b0, b1], dtype=np.int64)
                     if learn_both_sides:
+                        opp_tgt2, opp_val2 = _extract_privileged_opp_brought_target(battle2, battle1)
                         ep_steps_2.append(
                             {
                                 "obs": obs2.copy(),
+                                "hidden": h2_in,
                                 "a0": b0,
                                 "a1": b1,
-                                "logp": logp2,
-                                "value": val2,
-                                "mask0": m0_2,
-                                "mask1": m1_2,
+                                "logp": float(act_res2["logp"]),
+                                "value": float(act_res2["value"]),
+                                "mask0": act_res2["mask0"],
+                                "mask1": act_res2["mask1"],
                                 "reward": 0.0,
+                                "opp_brought_target": opp_tgt2,
+                                "opp_brought_valid": opp_val2,
                             }
                         )
             else:
@@ -291,6 +371,7 @@ class AutoregressivePPOTrainer:
             total_reward=total_r1,
             won=bool(b1.won),
             opponent_kind=opp_kind,
+            cts_masked=cts_masked,
         )
         self.episode_history.append(metrics)
         return metrics
@@ -301,6 +382,7 @@ class AutoregressivePPOTrainer:
             return None
 
         obs_t = torch.as_tensor(np.asarray(self.buffer.obs, dtype=np.float32), device=self.device)
+        hidden_t = torch.as_tensor(np.asarray(self.buffer.hidden, dtype=np.float32), device=self.device)
         a0_t = torch.as_tensor(np.asarray(self.buffer.a0, dtype=np.int64), device=self.device)
         a1_t = torch.as_tensor(np.asarray(self.buffer.a1, dtype=np.int64), device=self.device)
         old_logp_t = torch.as_tensor(np.asarray(self.buffer.logp, dtype=np.float32), device=self.device)
@@ -308,6 +390,8 @@ class AutoregressivePPOTrainer:
         mask1_t = torch.as_tensor(np.asarray(self.buffer.mask1, dtype=np.float32), device=self.device)
         returns_t = torch.as_tensor(np.asarray(self.buffer.returns, dtype=np.float32), device=self.device)
         adv_t = torch.as_tensor(np.asarray(self.buffer.advantages, dtype=np.float32), device=self.device)
+        opp_tgt_t = torch.as_tensor(np.asarray(self.buffer.opp_brought_target, dtype=np.float32), device=self.device)
+        opp_val_t = torch.as_tensor(np.asarray(self.buffer.opp_brought_valid, dtype=np.float32), device=self.device)
 
         if n > 1:
             adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
@@ -316,14 +400,21 @@ class AutoregressivePPOTrainer:
         bsz = min(self.ppo_config.minibatch_size, n)
         policy_losses: list[float] = []
         value_losses: list[float] = []
+        belief_losses: list[float] = []
         entropies: list[float] = []
+        value_stds: list[float] = []
 
         for _ in range(self.ppo_config.ppo_epochs):
             perm = torch.randperm(n, device=self.device)
             for start in range(0, n, bsz):
                 idx = perm[start : start + bsz]
-                new_logp, entropy, values = self.policy.evaluate_actions(
-                    obs_t[idx], a0_t[idx], a1_t[idx], mask0_t[idx], mask1_t[idx]
+                new_logp, entropy, quantiles, values, opp_logits = self.policy.evaluate_actions_full(
+                    obs_t[idx],
+                    a0_t[idx],
+                    a1_t[idx],
+                    mask0_t[idx],
+                    mask1_t[idx],
+                    hidden=hidden_t[idx],
                 )
                 ratio = torch.exp(torch.clamp(new_logp - old_logp_t[idx], -20.0, 20.0))
                 surr1 = ratio * adv_t[idx]
@@ -332,12 +423,26 @@ class AutoregressivePPOTrainer:
                 ) * adv_t[idx]
 
                 policy_loss = -torch.min(surr1, surr2).mean()
-                value_loss = 0.5 * (returns_t[idx] - values).pow(2).mean()
-                ent_mean = entropy.mean()
 
+                # Distributional Quantile Huber Loss + mean MSE stabilizer
+                q_loss = quantile_huber_loss(quantiles, returns_t[idx], self.policy.taus, kappa=1.0)
+                mse_loss = 0.5 * (returns_t[idx] - values).pow(2).mean()
+                value_loss = self.ppo_config.quantile_loss_coef * q_loss + 0.5 * mse_loss
+
+                # CTDE Auxiliary Opponent-Brought Belief BCE Loss (only on post-teampreview steps)
+                b_mask = opp_val_t[idx] > 0.5
+                if b_mask.any():
+                    belief_loss = F.binary_cross_entropy_with_logits(
+                        opp_logits[b_mask], opp_tgt_t[idx][b_mask]
+                    )
+                else:
+                    belief_loss = torch.zeros((), device=self.device)
+
+                ent_mean = entropy.mean()
                 loss = (
                     policy_loss
                     + self.ppo_config.value_coef * value_loss
+                    + self.ppo_config.belief_loss_coef * belief_loss
                     - self.ppo_config.entropy_coef * ent_mean
                 )
 
@@ -348,7 +453,9 @@ class AutoregressivePPOTrainer:
 
                 policy_losses.append(float(policy_loss.item()))
                 value_losses.append(float(value_loss.item()))
+                belief_losses.append(float(belief_loss.item()))
                 entropies.append(float(ent_mean.item()))
+                value_stds.append(float(quantiles.detach().std(dim=-1).mean().item()))
 
         self.buffer.clear()
         self._update_count += 1
@@ -366,6 +473,8 @@ class AutoregressivePPOTrainer:
             recent_win_rate=recent_wr,
             mean_episode_reward=mean_rew,
             batch_transitions=n,
+            belief_loss=float(np.mean(belief_losses)),
+            mean_value_std=float(np.mean(value_stds)),
         )
         self.update_history.append(um)
         return um
@@ -379,8 +488,9 @@ class AutoregressivePPOTrainer:
             ep_metrics = self.collect_episode(ep)
             if verbose:
                 status = "WIN " if ep_metrics.won else "LOSS"
+                obs_tag = "CTS" if ep_metrics.cts_masked else "OTS"
                 print(
-                    f"[Ep {ep:4d}/{self.ppo_config.episodes}] {status} | "
+                    f"[Ep {ep:4d}/{self.ppo_config.episodes}] {status} | {obs_tag} | "
                     f"vs={ep_metrics.opponent_kind:<9s} | turns={ep_metrics.turns:2d} | "
                     f"steps={ep_metrics.steps:2d} | reward={ep_metrics.total_reward:+.3f}"
                 )
@@ -390,19 +500,30 @@ class AutoregressivePPOTrainer:
                 if um is not None:
                     self.policy.save_checkpoint(
                         ckpt_dir / "ppo_latest.pt",
-                        extra={"episodes": ep, "recent_win_rate": um.recent_win_rate},
+                        extra={
+                            "episodes": ep,
+                            "recent_win_rate": um.recent_win_rate,
+                            "belief_loss": um.belief_loss,
+                            "mean_value_std": um.mean_value_std,
+                        },
                     )
                     if um.recent_win_rate >= best_wr:
                         best_wr = um.recent_win_rate
                         self.policy.save_checkpoint(
                             ckpt_dir / "ppo_best.pt",
-                            extra={"episodes": ep, "recent_win_rate": um.recent_win_rate},
+                            extra={
+                                "episodes": ep,
+                                "recent_win_rate": um.recent_win_rate,
+                                "belief_loss": um.belief_loss,
+                                "mean_value_std": um.mean_value_std,
+                            },
                         )
                     if verbose:
                         print(
                             f"  -> [PPO Update #{um.update_step}] trans={um.batch_transitions} | "
-                            f"pi_loss={um.policy_loss:.4f} | v_loss={um.value_loss:.4f} | "
-                            f"ent={um.entropy:.3f} | recent_wr={um.recent_win_rate*100:.1f}%"
+                            f"pi={um.policy_loss:.4f} | q_val={um.value_loss:.4f} | "
+                            f"belief={um.belief_loss:.4f} | v_std={um.mean_value_std:.3f} | "
+                            f"ent={um.entropy:.3f} | wr={um.recent_win_rate*100:.1f}%"
                         )
 
             if self.ppo_config.mode == "selfplay" and ep % self.ppo_config.snapshot_interval == 0:
