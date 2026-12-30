@@ -1,0 +1,1374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gen 9 VGC & Pokémon Champions 强化学习算法合理性与有效性深度评估报告</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --bg-elev: #111827;
+      --card: #162033;
+      --card-2: #1e293b;
+      --border: #2a3a54;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --blue: #3b82f6;
+      --violet: #a78bfa;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --pink: #f472b6;
+      --code-bg: #090f1c;
+    }
+    body.light {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --card: #ffffff;
+      --card-2: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --cyan: #0284c7;
+      --blue: #2563eb;
+      --violet: #7c3aed;
+      --green: #16a34a;
+      --amber: #d97706;
+      --red: #dc2626;
+      --pink: #db2777;
+      --code-bg: #0f172a;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      font-size: 14.5px;
+    }
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 17, 32, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    body.light .topbar { background: rgba(255, 255, 255, 0.94); }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: 0.2px;
+    }
+    .brand-badge {
+      background: linear-gradient(135deg, #0284c7, #7c3aed);
+      color: #fff;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-weight: 700;
+    }
+    .nav-links {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      transition: all 0.15s;
+    }
+    .nav-links a:hover {
+      color: var(--text);
+      background: var(--card-2);
+      border-color: var(--border);
+    }
+    .btn {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 24px 22px 64px;
+    }
+
+    /* Hero Header */
+    .hero {
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(124, 58, 237, 0.14) 55%, rgba(239, 68, 68, 0.10));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 30px;
+      margin-bottom: 24px;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero h1 {
+      margin: 0 0 8px 0;
+      font-size: 26px;
+      line-height: 1.3;
+      letter-spacing: -0.2px;
+    }
+    .hero-sub {
+      color: var(--muted);
+      font-size: 14px;
+      margin: 0 0 18px 0;
+      max-width: 980px;
+    }
+    .meta-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .pill.green { border-color: rgba(34, 197, 94, 0.5); color: #4ade80; background: rgba(34, 197, 94, 0.10); }
+    .pill.red { border-color: rgba(239, 68, 68, 0.5); color: #f87171; background: rgba(239, 68, 68, 0.12); }
+    .pill.amber { border-color: rgba(245, 158, 11, 0.5); color: #fbbf24; background: rgba(245, 158, 11, 0.12); }
+    .pill.blue { border-color: rgba(56, 189, 248, 0.5); color: var(--cyan); background: rgba(56, 189, 248, 0.10); }
+    .pill.violet { border-color: rgba(167, 139, 250, 0.5); color: #c4b5fd; background: rgba(167, 139, 250, 0.12); }
+    body.light .pill.green { color: #15803d; }
+    body.light .pill.red { color: #b91c1c; }
+    body.light .pill.amber { color: #b45309; }
+    body.light .pill.violet { color: #6d28d9; }
+
+    /* Score Strip */
+    .score-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+    }
+    .score-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .score-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+    .score-val { font-size: 30px; font-weight: 800; line-height: 1.1; }
+    .score-desc { font-size: 12.5px; color: var(--muted); }
+    .bar-track {
+      height: 7px;
+      background: var(--card-2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .bar-fill { height: 100%; border-radius: 999px; }
+
+    /* Section */
+    section {
+      margin-top: 28px;
+      scroll-margin-top: 74px;
+    }
+    .sec-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      padding-bottom: 8px;
+      border-bottom: 2px solid var(--border);
+    }
+    .sec-hdr h2 {
+      margin: 0;
+      font-size: 19px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: var(--blue);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    .card h3 {
+      margin: 0 0 10px 0;
+      font-size: 15.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      border-left: 4px solid var(--cyan);
+      background: rgba(56, 189, 248, 0.08);
+      font-size: 13.5px;
+    }
+    .callout.danger { border-left-color: var(--red); background: rgba(239, 68, 68, 0.10); }
+    .callout.warn { border-left-color: var(--amber); background: rgba(245, 158, 11, 0.10); }
+    .callout.success { border-left-color: var(--green); background: rgba(34, 197, 94, 0.10); }
+
+    /* KPI mini strip */
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+    }
+    .kpi .k-lbl { font-size: 11.5px; color: var(--muted); }
+    .kpi .k-val { font-size: 20px; font-weight: 800; margin: 2px 0; }
+    .kpi .k-sub { font-size: 11px; color: var(--muted); }
+
+    /* Issue Cards */
+    .filter-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .issue-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+      gap: 14px;
+    }
+    .issue-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--red);
+      border-radius: 10px;
+      padding: 15px 17px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .issue-card.p1 { border-left-color: var(--amber); }
+    .issue-card.p2 { border-left-color: var(--cyan); }
+    .issue-card.hidden { display: none; }
+    .issue-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .issue-title { font-weight: 800; font-size: 14.5px; }
+    .tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      display: inline-block;
+    }
+    .tag.p0 { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.5); }
+    .tag.p1 { background: rgba(245, 158, 11, 0.22); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.5); }
+    .tag.p2 { background: rgba(56, 189, 248, 0.20); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
+    .tag.fixed { background: rgba(34, 197, 94, 0.20); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.5); }
+    .tag.todo { background: rgba(167, 139, 250, 0.20); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.5); }
+    body.light .tag.p0 { color: #b91c1c; }
+    body.light .tag.p1 { color: #b45309; }
+    body.light .tag.p2 { color: #0369a1; }
+    body.light .tag.fixed { color: #15803d; }
+    body.light .tag.todo { color: #6d28d9; }
+
+    .evidence-box {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 11px;
+      font-size: 12.5px;
+    }
+    .fix-box {
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      border-radius: 7px;
+      padding: 8px 11px;
+      font-size: 12.5px;
+    }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--card-2);
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--cyan);
+      white-space: nowrap;
+    }
+    tr:hover td { background: rgba(56, 189, 248, 0.04); }
+
+    /* Code & Formula blocks */
+    code {
+      font-family: "Cascadia Code", "Consolas", "Fira Code", monospace;
+      font-size: 12.2px;
+      background: rgba(148, 163, 184, 0.16);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    pre {
+      background: var(--code-bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 13px 15px;
+      overflow-x: auto;
+      font-family: "Cascadia Code", "Consolas", monospace;
+      font-size: 12.2px;
+      line-height: 1.55;
+      margin: 10px 0;
+    }
+    .math-box {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-family: "Cambria Math", "Times New Roman", serif;
+      font-size: 14.5px;
+      margin: 8px 0;
+      overflow-x: auto;
+    }
+
+    /* Tabs for Optimization Blueprints */
+    .tab-bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Charts */
+    .chart-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+    }
+    svg text { fill: var(--text); font-family: "Segoe UI", "PingFang SC", sans-serif; }
+    .svg-muted { fill: var(--muted) !important; }
+
+    /* Details Accordion */
+    details {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-top: 10px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--cyan);
+      font-size: 13px;
+    }
+
+    footer {
+      margin-top: 44px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    @media (max-width: 720px) {
+      .grid-2, .issue-grid { grid-template-columns: 1fr; }
+      .hero h1 { font-size: 21px; }
+    }
+    @media print {
+      .topbar, .filter-bar, .tab-bar { display: none !important; }
+      .tab-panel { display: block !important; margin-bottom: 18px; }
+      body { background: #fff; color: #000; }
+      .card, .issue-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>🧠 VGC RL 算法专家审计报告</span>
+      <span class="brand-badge">实证基准 × 源码级诊断</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#sec-exec">1. 总体结论与雷达图</a>
+      <a href="#sec-bench">2. 实证基准数据</a>
+      <a href="#sec-sound">3. 算法合理性评估</a>
+      <a href="#sec-issues">4. 12大有效性病灶</a>
+      <a href="#sec-compare">5. 横向SOTA对标</a>
+      <a href="#sec-solutions">6. 深度优化方案</a>
+      <a href="#sec-roadmap">7. 分阶段实施路线</a>
+    </nav>
+    <div style="display:flex;gap:8px;">
+      <button id="btn-theme" class="btn">☀️ 切换亮色/暗色</button>
+      <button onclick="window.print()" class="btn">🖨️ 打印 / 存为PDF</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- HERO -->
+    <section class="hero" id="sec-exec" style="margin-top:0;">
+      <h1>Gen 9 VGC &amp; Pokémon Champions 强化学习算法合理性与有效性评估报告</h1>
+      <p class="hero-sub">
+        本报告基于对 <code>vgc_rl</code> 核心代码（<code>network.py</code> / <code>ppo_trainer.py</code> / <code>observation.py</code> / <code>belief.py</code> / <code>action_space.py</code> / <code>outcome_projector.py</code> / <code>game_theory.py</code> / <code>meta/</code>）的源码级审计，并结合对现存检查点 <code>outputs/checkpoints/ppo_best.pt</code> 与 <code>outputs/meta/meta_results.json</code> 的本地 Showdown 实证对战测试，以及与 <code>@Pokemon_RL_system</code>（Foul Play / IS-MCTS）和前沿不完全信息博弈 RL（AlphaStar / ReBeL / R2D2 / PSRO）的横向对比，系统评估其理论合理性与实战有效性，并给出可落地的分阶段优化方案。
+      </p>
+      <div class="meta-pills">
+        <span class="pill blue">📦 评估对象: vgc_rl (Gen 9 VGC + Champions Reg M-D)</span>
+        <span class="pill violet">🧬 模型参数量: 514,055 (≈ 2.08 MB)</span>
+        <span class="pill amber">🎯 检查点进度: ppo_best.pt = 4局 / ppo_latest.pt = 8局</span>
+        <span class="pill green">✅ 本轮已完成核心机制与BPTT/Meta底层修复 (28/28测试通过)</span>
+      </div>
+
+      <div class="score-grid">
+        <div class="score-card">
+          <div class="score-label">理论架构合理性 (Design Validity)</div>
+          <div class="score-val" style="color:var(--cyan);">7.8 <span style="font-size:15px;color:var(--muted);">/ 10</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:78%;background:linear-gradient(90deg,#0284c7,#38bdf8);"></div></div>
+          <div class="score-desc">自回归联合动作分解 + 分层合法掩码 + Entity Transformer + CTDE信念头 + 分位数分布Critic + 零和Nash博弈，理论范式高度契合双打 POSG 本质。</div>
+        </div>
+        <div class="score-card">
+          <div class="score-label">当前 RL 实效性 (Empirical RL Effectiveness)</div>
+          <div class="score-val" style="color:var(--red);">3.2 <span style="font-size:15px;color:var(--muted);">/ 10</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:32%;background:linear-gradient(90deg,#dc2626,#f87171);"></div></div>
+          <div class="score-desc">实测纯 PPO 策略对启发式 <b>0.0% (0/10)</b>、对随机 <b>50.0% (5/10)</b>；分位数交叉率 <b>100%</b>；胜率校准误差 <b>ECE = 0.487</b>。当前实战强表现几乎全靠启发式+搜索兜底。</div>
+        </div>
+        <div class="score-card">
+          <div class="score-label">搜索+启发式混合表现 (Hybrid Advisor)</div>
+          <div class="score-val" style="color:var(--green);">8.1 <span style="font-size:15px;color:var(--muted);">/ 10</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:81%;background:linear-gradient(90deg,#16a34a,#4ade80);"></div></div>
+          <div class="score-desc">接入 Top-3 启发式候选注入 + 2步零和 Nash Minimax 后，对启发式胜率跃升至 <b>83.3% (5/6)</b>，但搜索叶子未接入神经网络价值估计，且深度3延迟达 2.92s。</div>
+        </div>
+        <div class="score-card">
+          <div class="score-label">本轮修复后工程就绪度 (Post-Fix Readiness)</div>
+          <div class="score-val" style="color:var(--violet);">7.4 <span style="font-size:15px;color:var(--muted);">/ 10</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:74%;background:linear-gradient(90deg,#7c3aed,#a78bfa);"></div></div>
+          <div class="score-desc">已落地序列化 Truncated-BPTT、KL 早停、Ng et al. 策略不变势能塑形、换边对称+Wilson CI+留出式 Meta 评估及单次 Mega/行动顺序速度反推修复。</div>
+        </div>
+      </div>
+
+      <div class="callout danger" style="margin-top:18px;margin-bottom:0;">
+        <b>⚡ 核心专家诊断结论（一句话总结）：</b>
+        该项目在<b>问题建模与顶层架构设计上非常先进且合理</b>（直击双打组合动作爆炸、6选4不完全信息、高方差 RNG 风险敏感性、同时行动纳什混合策略四大难点），但在<b>实际学习闭环中存在严重的「搜索替代学习」与「表征/吞吐/校准三重断层」</b>——当前工作台展示出的高水准决策（83.3% 胜率）几乎完全来自规则启发式候选注入 + 2步零和搜索，而底层的 RL 策略网络本身仍停留在近随机状态（训练仅 4–8 局、缺少特性/道具/招式嵌入、均值池化破坏槽位空间、分位数 100% 交叉、胜率映射未校准）。打通<b>「表征嵌入重构 → 并行 Bridge 高吞吐训练 → 行为克隆预热 → 搜索-RL 双向蒸馏」</b>是让 RL 从“展示壳”进化为真正超人类对战引擎的关键。
+      </div>
+    </section>
+
+    <!-- SECTION 1: RADAR & BENCHMARK -->
+    <section id="sec-bench">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">1</span> 多维度能力雷达图 &amp; 实证对战基准测试</h2>
+        <span class="pill blue">实测环境: Local ShowdownSimBridge · CPU · 2026-12-30</span>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi">
+          <div class="k-lbl">纯 PPO (ppo_best.pt) vs 启发式</div>
+          <div class="k-val" style="color:var(--red);">0.0%</div>
+          <div class="k-sub">Reg I 0/10 · Champions 0/6</div>
+        </div>
+        <div class="kpi">
+          <div class="k-lbl">纯 PPO vs 随机策略 (Random)</div>
+          <div class="k-val" style="color:var(--amber);">50.0%</div>
+          <div class="k-sub">5/10 · 95% Wilson CI [23.7%, 76.3%]</div>
+        </div>
+        <div class="kpi">
+          <div class="k-lbl">Advisor (启发式注入+2步Nash) vs 启发式</div>
+          <div class="k-val" style="color:var(--green);">83.3%</div>
+          <div class="k-sub">5/6 · 95% Wilson CI [43.6%, 97.0%]</div>
+        </div>
+        <div class="kpi">
+          <div class="k-lbl">11分位数 Critic 交叉率</div>
+          <div class="k-val" style="color:var(--red);">100.0%</div>
+          <div class="k-sub">q_i &gt; q_{i+1} 全部前向均发生交叉</div>
+        </div>
+        <div class="kpi">
+          <div class="k-lbl">胜率估计校准误差 (ECE / Brier)</div>
+          <div class="k-val" style="color:var(--red);">0.487</div>
+          <div class="k-sub">Brier = 0.237 (恒猜0.5为0.250)</div>
+        </div>
+        <div class="kpi">
+          <div class="k-lbl">搜索前瞻推理耗时 (Depth 1/2/3)</div>
+          <div class="k-val" style="color:var(--amber);">0.29 / 0.51 / 2.92s</div>
+          <div class="k-sub">Depth 3 指数级膨胀 (5.7×)</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Radar SVG -->
+        <div class="card">
+          <h3>🧭 8维 RL 能力雷达：理论合理性 vs 当前实效 vs 优化目标态</h3>
+          <div class="chart-box">
+            <svg id="radar-svg" viewBox="0 0 460 360" style="width:100%;max-width:460px;height:auto;"></svg>
+          </div>
+          <div style="display:flex;justify-content:center;gap:16px;font-size:12px;margin-top:6px;flex-wrap:wrap;">
+            <span><span style="display:inline-block;width:11px;height:11px;border-radius:2px;background:#38bdf8;margin-right:4px;"></span>设计合理性 (7.8)</span>
+            <span><span style="display:inline-block;width:11px;height:11px;border-radius:2px;background:#ef4444;margin-right:4px;"></span>当前实效性 (3.2)</span>
+            <span><span style="display:inline-block;width:11px;height:11px;border-radius:2px;background:#22c55e;margin-right:4px;"></span>优化后目标态 (9.0+)</span>
+          </div>
+        </div>
+
+        <!-- Empirical Winrate + CI & Latency SVG -->
+        <div class="card">
+          <h3>📊 实测胜率 (含 95% Wilson 置信区间) &amp; 搜索延迟剖面</h3>
+          <div class="chart-box">
+            <svg id="bench-svg" viewBox="0 0 480 205" style="width:100%;height:auto;"></svg>
+          </div>
+          <div style="border-top:1px solid var(--border);margin:12px 0;padding-top:10px;">
+            <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;color:var(--cyan);">⏱️ 搜索深度推理延迟 &amp; 514K 模型参数结构分布</div>
+            <svg id="param-svg" viewBox="0 0 480 120" style="width:100%;height:auto;"></svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Detailed Benchmark Table -->
+      <div class="card" style="margin-top:16px;">
+        <h3>📋 实证基准明细表（基于项目实际保存权重 <code>outputs/checkpoints/ppo_best.pt</code> 与 <code>outputs/meta/meta_results.json</code>）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>评估实验 / 资产</th>
+                <th>赛制与对手</th>
+                <th>胜率 (95% Wilson CI)</th>
+                <th>平均回合 / 策略熵</th>
+                <th>价值估计 &amp; 校准诊断</th>
+                <th>专家解读</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>纯 PPO 策略</b><br><code>ppo_best.pt</code> (Ep=4)</td>
+                <td>Reg I vs Random<br>(10局)</td>
+                <td><b>50.0%</b> (5/10)<br><span style="color:var(--muted);">[23.7%, 76.3%]</span></td>
+                <td>11.3 回合<br>H(slot0)=1.733</td>
+                <td>V_win=-0.040 / V_loss=-0.044<br>Brier=0.249 · 交叉率 100%</td>
+                <td><span class="tag p0">未收敛</span> 与随机策略无统计差异，Critic 无法区分胜负态。</td>
+              </tr>
+              <tr>
+                <td><b>纯 PPO 策略</b><br><code>ppo_best.pt</code> (Ep=4)</td>
+                <td>Reg I vs Heuristic<br>(10局)</td>
+                <td><b style="color:var(--red);">0.0%</b> (0/10)<br><span style="color:var(--muted);">[0.0%, 27.8%]</span></td>
+                <td>6.1 回合<br>H(slot0)=1.422</td>
+                <td>V_loss=-0.046 → 预测胜率 48.7%<br><b>ECE=0.487</b> · Brier=0.237</td>
+                <td><span class="tag p0">严重欠训练+失准</span> 10战全败但全程预测 ~49% 胜率，误导审计曲线。</td>
+              </tr>
+              <tr>
+                <td><b>纯 PPO 策略</b><br><code>ppo_best.pt</code> (Ep=4)</td>
+                <td>Champions Reg M-D vs Heuristic (6局)</td>
+                <td><b style="color:var(--red);">0.0%</b> (0/6)<br><span style="color:var(--muted);">[0.0%, 39.0%]</span></td>
+                <td>4.83 回合<br>H(slot0)=1.323</td>
+                <td>V_loss=-0.041 → 预测胜率 48.8%<br><b>ECE=0.488</b> · 交叉率 100%</td>
+                <td><span class="tag p0">跨赛制盲区</span> 新 Mega/SP/新特性无嵌入表征，旧策略零迁移能力。</td>
+              </tr>
+              <tr>
+                <td><b>混合决策器 (Advisor)</b><br>启发式Top3 + 2步Nash</td>
+                <td>Reg I vs Heuristic<br>(6局)</td>
+                <td><b style="color:var(--green);">83.3%</b> (5/6)<br><span style="color:var(--muted);">[43.6%, 97.0%]</span></td>
+                <td>单步延迟 509ms<br>(3步达 2920ms)</td>
+                <td>由 <code>MultiStepMinimaxPlanner</code> 手工势能叶节点驱动</td>
+                <td><span class="tag fixed">搜索有效</span> 证明 2步同时行动 Nash 博弈显著强于1步启发式，值得作为 Teacher 蒸馏！</td>
+              </tr>
+              <tr>
+                <td><b>历史 Meta 评测产物</b><br><code>meta_results.json</code></td>
+                <td>Reg I 4队循环赛<br>(games_per_pair=2)</td>
+                <td>Calyrex-Ice 100% (2/2)<br>Calyrex-Shadow 0% (0/2)</td>
+                <td>Nash=[0, 0, 1, 0]<br>Exploitability=0.0</td>
+                <td>Elo 跨度 <b>2226 vs 773 (差1453分)</b><br>2/2 真实 CI=[34%, 100%]</td>
+                <td><span class="tag p1">小样本失真</span> 每对2局导致 LP 纳什权重坍缩为极端 100%，Elo 严重过拟合噪声。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: SOUNDNESS ASSESSMENT -->
+    <section id="sec-sound">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">2</span> 算法理论合理性深度评估（设计亮点与数学依据）</h2>
+        <span class="pill green">理论方向评分: 7.8 / 10</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. 自回归联合动作分解与精确分层掩码 <span class="pill green">高度合理 · 9/10</span></h3>
+          <p>双打单回合联合动作空间为 <code>107 × 107 = 11,449</code>，直接扁平输出会导致极度稀疏的探索与海量非法组合（双换同一后备、双太晶/双Mega、单后备双强制换人冲突）。项目采用链式自回归分解：</p>
+          <div class="math-box">
+            π<sub>θ</sub>(a<sub>0</sub>, a<sub>1</sub> | h<sub>t</sub>) = π<sub>0</sub>(a<sub>0</sub> | h<sub>t</sub>; M<sub>0</sub>) · π<sub>1</sub>(a<sub>1</sub> | h<sub>t</sub>, e(a<sub>0</sub>); M<sub>1</sub>(a<sub>0</sub>))
+          </div>
+          <p style="margin-bottom:0;">
+            配合 <code>action_space.py</code> 的 <code>JointMaskTable</code>（利用 <code>DoubleBattleOrder.join_orders</code> 预计算精确联合合法集，并在本轮补齐单次 Mega / 禁止 Champions 太晶的全局不变量），保证 <b>100% 合法采样</b>且计算复杂度从 O(A²) 降至 O(2A)，同时在 6 选 4 Team Preview 与 2v2 对战阶段保持统一策略网络接口。
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. Entity-Transformer + GRU + CTDE 不完全信息建模 <span class="pill blue">方向正确 · 8/10</span></h3>
+          <p>宝可梦 VGC 本质上是 <b>不完全信息随机博弈（POSG）</b>：隐藏 4/6 选出、隐藏努力值/性格（即便在 OTS 中也隐藏）、CTS 隐藏配招道具。项目架构包含三大正确支柱：</p>
+          <ul style="margin:6px 0 0 18px;padding:0;">
+            <li><b>实体集注意力</b>：将 <code>[Global, My0..5, Opp0..5]</code> 共 13 个 Token 输入 2 层 Pre-LN Transformer，天然建模己敌克制与联防交互；</li>
+            <li><b>CTDE 辅助信念监督</b>：训练期从 <code>battle2</code> 提取对手真实 4/6 选出作为特权标签训练 <code>opp_brought_head</code>（BCE），推理期仅用部分观测并将后排概率残差反馈回 <code>decision_ctx</code>；</li>
+            <li><b>显式贝叶斯先验</b>：<code>VGCBeliefTracker</code> 维护后排带出后验（和恒为4）、速度努力值区间 <code>[min_spe, max_spe]</code> 及解析先手概率 <code>P(outspeed)</code>，并支持 CTS Dropout 域随机化。</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h3>3. 分位数分布 Critic + 胜率自适应风险偏好 <span class="pill blue">贴合随机性 · 8/10</span></h3>
+          <p>宝可梦包含 16 段伤害乱数、非必中招式、1/24 暴击、畏缩与 1/3<sup>k</sup> 连续守住。传统均值 Critic <code>E[R]</code> 无法区分“稳定 100% 命中收割”与“70% 命中赌命”。项目引入 11 分位 QR-DQN Critic 与动态风险目标：</p>
+          <div class="math-box">
+            U(a) = E[Z] + 0.35·(CVaR<sub>20</sub> - E[Z]) &nbsp;(优势 P<sub>win</sub> ≥ 62%) &nbsp;|&nbsp; E[Z] + 0.30·(P<sub>90</sub> - E[Z]) &nbsp;(劣势 P<sub>win</sub> ≤ 38%)
+          </div>
+          <p style="margin-bottom:0;">
+            这在决策论上对应 <b>动态风险厌恶/风险偏好切换</b>（顺风局最小化下尾方差防翻盘，逆风局拥抱上尾高乱数/暴击翻盘），是竞技宝可梦顶级人类选手的真实博弈直觉的数学形式化。
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. 同时行动矩阵博弈 (IESDS + 零和 Nash LP) <span class="pill green">博弈论严谨 · 8.5/10</span></h3>
+          <p>双打属于<b>同时行动博弈（Simultaneous-Move Game）</b>，经典轮流行动的 Alpha-Beta 剪枝在“守住 vs 集火 vs 换人”猜拳局中必然产生先手/后手模型偏差。项目通过 <code>game_theory.py</code> 在每个前瞻节点执行：</p>
+          <div class="math-box">
+            v* = max<sub>p ∈ Δ</sub> min<sub>q ∈ Δ</sub> p<sup>T</sup> M q &nbsp;&nbsp;(先经 IESDS 剔除严格劣势策略，再由 SciPy HiGHS 精确求解)
+          </div>
+          <p style="margin-bottom:0;">
+            配合 <code>ShowdownSimBridge</code> 挂载原版 Showdown 引擎的精确 PRNG 遥测与 O(1) <code>Battle.toJSON()</code> 回溯，为构建可复现、可审计的策略推理与反事实分析提供了极佳底座。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: 12 CORE ISSUES -->
+    <section id="sec-issues">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">3</span> 当前 RL 与评估体系的 12 项核心问题诊断</h2>
+        <div class="filter-bar">
+          <button class="btn active" data-filter="all">全部 (12)</button>
+          <button class="btn" data-filter="p0">🔴 P0 致命阻断 (5)</button>
+          <button class="btn" data-filter="p1">🟠 P1 严重性能瓶颈 (4)</button>
+          <button class="btn" data-filter="p2">🔵 P2 评估与机制偏差 (3)</button>
+        </div>
+      </div>
+
+      <div class="issue-grid" id="issue-grid">
+        <!-- P0-1 -->
+        <div class="issue-card p0" data-sev="p0">
+          <div class="issue-top">
+            <span class="issue-title">P0-1 · 循环 PPO 隐状态陈旧与 BPTT 梯度断裂</span>
+            <div><span class="tag p0">P0 致命</span> <span class="tag fixed">已在本轮修复</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>ppo_trainer.py:373-415</code> 原实现将对局拆散为独立转移并随机打乱（<code>torch.randperm(n)</code>），再用采样期冻结的 <code>hidden_t[idx]</code> 单步前向。导致：① 权重更新后旧 <code>h_t</code> 分布漂移（R2D2 陈旧隐状态问题）；② <code>belief_gru</code> 仅获 1 步梯度，无法完成 Team Preview → Turn 5 跨回合信用分配。
+          </div>
+          <div class="fix-box">
+            <b>已落地修复 &amp; 进一步深化：</b>已新增 <code>network.evaluate_episode_sequence()</code> 按完整对局序列重算 GRU 隐状态执行 Truncated-BPTT 并加入 <code>target_kl=0.03</code> 早停；后续大规模训练需补充 R2D2 风格 Burn-in 切块批处理（Padding + Masked GRU）以支持跨局并行 GPU 加速。
+          </div>
+        </div>
+
+        <!-- P0-2 -->
+        <div class="issue-card p0" data-sev="p0">
+          <div class="issue-top">
+            <span class="issue-title">P0-2 · 状态表征存在严重信息盲区与类别标量失真</span>
+            <div><span class="tag p0">P0 致命</span> <span class="tag todo">待架构重构</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>observation.py:286-455</code>（<code>OBS_DIM=1224</code>）：
+            ① <b>特性完全未编码</b>（0 维！网络无法区分威吓、恶作剧之心、无形拳、四灾、多重鳞片、超级日光、龙皮肤）；
+            ② <b>道具压缩为 1 个存在位</b>（<code>vec[45]</code>）+ 1 个粗粒披带/围巾位（<code>vec[57]</code>），眼镜/头带/突击背心/命玉/清净坠饰/Mega石全盲；
+            ③ <b>类别型枚举用连续标量编码</b>：<code>vec[42]</code> 太晶属性与 <code>vec[44]</code> 异常状态直接按 <code>(idx+1)/N</code> 线性归一化，迫使线性层错误假设“火系介于电系与飞行系中间”；
+            ④ 招式仅含 10 维数值摘要，缺少招式身份嵌入（无法区分击掌奇袭、看我嘛、帮助、再来一次、顺风、诡计）。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>升级为 <b>VGCNet v3 混合实体嵌入编码器</b>：引入 <code>nn.Embedding</code> 学习 Species / Ability / Item / Move 身份向量（共享词表或由 Pokédex 属性预初始化），并将 Status(7)、Tera Type(20)、Weather/Terrain/Move Category 全部改为严格 One-Hot / Multi-Hot 编码。
+          </div>
+        </div>
+
+        <!-- P0-3 -->
+        <div class="issue-card p0" data-sev="p0">
+          <div class="issue-top">
+            <span class="issue-title">P0-3 · 均值池化破坏双打槽位身份 &amp; 招式槽位非置换等变</span>
+            <div><span class="tag p0">P0 致命</span> <span class="tag todo">待架构重构</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>network.py:209-211</code> 执行 <code>my_out = encoded[:, 1:7].mean(dim=1)</code> 与 <code>opp_out = encoded[:, 7:13].mean(dim=1)</code>，将左位(Slot 0)、右位(Slot 1)与 4 只后备的 Token 混为一团！下游 <code>slot0_head</code> 与 <code>slot1_head</code> 只能从混合向量中艰难反推“左位是谁、右位是谁”。同时，离散动作索引 <code>7..106</code> 硬绑定招式槽位顺序（<code>move_idx 0..3</code>），导致把同一队伍中招式 1 与招式 2 换个顺序，策略输出即完全失效！
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>① <b>显式槽位路由池化</b>：按活跃槽位精确拼接 <code>[g_out, my_act0, my_act1, opp_act0, opp_act1, mean(my_bench), mean(opp_bench)]</code>；② <b>Pointer / 双线性注意力动作头</b>：用当前槽位上下文直接与该宝可梦 4 个招式 Token、目标 Token、后备 Token 做点积打分，天然实现招式顺序与队伍顺序的 <b>100% 置换等变性</b>！
+          </div>
+        </div>
+
+        <!-- P0-4 -->
+        <div class="issue-card p0" data-sev="p0">
+          <div class="issue-top">
+            <span class="issue-title">P0-4 · 单环境 WebSocket 吞吐瓶颈与极小批量更新导致严重欠训练</span>
+            <div><span class="tag p0">P0 致命</span> <span class="tag todo">急需并行化</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>实证数据：</b><code>ppo_best.pt</code> 仅训练 <b>4 局</b>、<code>ppo_latest.pt</code> 仅训练 <b>8 局</b>！原因在 <code>ppo_trainer.py</code> + <code>config.py</code>：① 依赖单实例同步 WebSocket Showdown 环境（含序列化与异步事件循环开销）；② <code>update_every_episodes = 4</code> 每批仅收集约 30–45 条转移，甚至小于 <code>minibatch_size = 64</code>，高方差梯度极易引发策略震荡；③ 竞技双打 RL 收敛通常需要 <b>5万–20万局</b>（500K–2M 转移）。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>用 <b>多进程向量化 <code>ShowdownSimBridge</code> Worker 池（16–32 并发 Node 子进程）</b> 取代 WebSocket 训练环境（单 Worker 实测 15–20 steps/s，24 并发可达 <b>350–450 steps/s</b>，10 万步仅需 ~4 分钟），并将每轮 PPO Rollout 批量提升至 <b>2,048–4,096 transitions</b>（~250–400 局/更新）。
+          </div>
+        </div>
+
+        <!-- P0-5 -->
+        <div class="issue-card p0" data-sev="p0">
+          <div class="issue-top">
+            <span class="issue-title">P0-5 · 分位数 100% 交叉 &amp; 未校准硬编码胜率映射 (ECE=0.487)</span>
+            <div><span class="tag p0">P0 致命</span> <span class="tag todo">待网络升级</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>实证与源码定位：</b>① <code>network.py:183</code> <code>quantile_head</code> 直接输出 11 个无约束实数，实测在所有 26 场对战评估中 <b>分位数交叉率高达 100.0%</b>（<code>predict_value_distribution</code> 仅在推理期用 <code>np.sort</code> 强行掩盖，但训练期梯度已污染分位数语义）；② <code>recorder.py:67</code> / <code>rl_player.py:25</code> 用硬编码 <code>sigmoid(V * 1.15)</code> 将塑形回报 V 转为胜率，实测对启发式 0% 胜率却全程预测 48.7%（<b>ECE = 0.487</b>，Brier = 0.237）。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>① 采用 <b>单调递增累积参数化</b> <code>q_0 = f_0(h), q_k = q_{k-1} + softplus(Δ_k(h))</code>，数学上保证 <b>0% 分位数交叉</b>；② 增加独立 <b>Win-Probability Calibration Head</b>（直接用终局胜负标签 <code>y ∈ {0, 1}</code> 做 BCE 训练 + 验证集温度缩放），彻底解耦塑形回报尺度与真实胜率概率。
+          </div>
+        </div>
+
+        <!-- P1-6 -->
+        <div class="issue-card p1" data-sev="p1">
+          <div class="issue-top">
+            <span class="issue-title">P1-6 · 搜索与学习完全割裂 &amp; 深度 3 指数级延迟爆炸</span>
+            <div><span class="tag p1">P1 严重</span> <span class="tag todo">待双向耦合</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码与实测：</b>① <code>game_theory.py:727</code> 的多步叶子估值 <code>_evaluate_state</code> 纯粹是手工加权公式（血量+击倒+顺风），<b>完全未调用训练好的神经网络分位数 Critic</b>；② 反过来，2步 Nash 搜索（实测对启发式 83.3% 胜率）产出的高质量混合策略从未反哺/蒸馏回 PPO 网络；③ 深度 1→2→3 延迟实测 <code>293ms → 509ms → 2,920ms</code>（5.7× 暴涨），且 <code>depth≥2</code> 分支仅用固定启发式截断。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>构建 <b>ReBeL / AlphaZero 式搜索-学习闭环</b>：① 搜索树叶节点用校准后的神经 Critic <code>V_θ(s_L)</code> 替代手工势能，扩展节点用策略网络 <code>π_θ</code> 先验剪枝（将 depth 3 压回 &lt;400ms）；② 将 2步 Nash 求解策略 <code>p*_Nash</code> 通过交叉熵蒸馏损失 <code>L_distill = -Σ p*_Nash log π_θ</code> 反哺策略网络，实现自我进化。
+          </div>
+        </div>
+
+        <!-- P1-7 -->
+        <div class="issue-card p1" data-sev="p1">
+          <div class="issue-top">
+            <span class="issue-title">P1-7 · 奖励塑形不变性违背 &amp; 中间奖励盖过胜负终局奖励</span>
+            <div><span class="tag p1">P1 严重</span> <span class="tag fixed">不变性已修</span> <span class="tag todo">权重待调优</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>vgc_env.py:103-147</code> &amp; <code>config.py:39-41</code>：① 原版使用 <code>Phi(s') - Phi(s)</code> 而非 Ng et al. (1999) 的 <code>γ·Phi(s') - Phi(s)</code>（且终局未归零 <code>Phi(s_T)=0</code>），在 <code>γ=0.99</code> 下引入拖延/抢血策略偏置；② <code>hp_w=0.25, faint_w=0.50</code> 导致 4 只宝可梦中间塑形极差达 <code>±3.0</code>，<b>大于终局胜负奖励 <code>win_reward=±2.0</code></b>，诱发“刷血量差而非保胜局”的次优行为；③ Team Preview 两步全程 0 奖励，仅靠 <code>γ^T</code> 反向传播极易高方差。
+          </div>
+          <div class="fix-box">
+            <b>修复与调优：</b>本轮已在 <code>vgc_env.py</code> 严格落实 Ng et al. 势能塑形（非终局 <code>γ·Phi(s') - Phi(s)</code>，终局 <code>±win_w - Phi(s_{T-1})</code>）。下一步建议将 <code>win_reward</code> 提至 <b>5.0</b>、将塑形系数随训练退火（annealing 1.0 → 0.1），并为 Team Preview 增加独立辅助胜率回归目标。
+          </div>
+        </div>
+
+        <!-- P1-8 -->
+        <div class="issue-card p1" data-sev="p1">
+          <div class="issue-top">
+            <span class="issue-title">P1-8 · 静态自博弈缺乏 PFSP / PSRO 机制与解耦验证集</span>
+            <div><span class="tag p1">P1 严重</span> <span class="tag todo">待联赛升级</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>ppo_trainer.py:239-250, 496-508</code>：① 对手池采用均匀采样旧快照 + 固定 25% 启发式，无法针对当前策略的短板对手加权训练，容易在循环克制中产生策略遗忘与震荡；② <code>ppo_best.pt</code> 直接以最近 10 局混合训练胜率（混杂启发式/自博弈/旧快照/OTS/CTS）作为模型选择标准，噪声极大（例如 4 局中偶然赢 2 局即被锁定为 best！）；③ 缺少防策略漂移的 KL Anchor 锚定损失。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>引入 <b>AlphaStar 式 PFSP（优先级虚拟自博弈）联赛</b>：按 <code>P(opp_j) ∝ (1 - WR_j)^p</code> 重点匹配“难缠但可击败”的历史快照与专精 Exploiter；加入相对 BC 教师的 KL 正则项防崩溃；建立<b>独立固定基准验证集</b>（每 500 局固定评测 50 局 OTS + 50 局 CTS 对战 Heuristic / Minimax / 固定锚点模型）并用 Elo + Brier 选优。
+          </div>
+        </div>
+
+        <!-- P1-9 -->
+        <div class="issue-card p1" data-sev="p1">
+          <div class="issue-top">
+            <span class="issue-title">P1-9 · 推演树缺少不完全信息世界采样（Determinization / IS-MCTS）</span>
+            <div><span class="tag p1">P1 严重</span> <span class="tag todo">待参考FoulPlay升级</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码与横向对比：</b><code>game_theory.py</code> 在 depth≥2 时使用确定性期望伤害（<code>dmg * acc</code>）且仅基于单一猜测的对手配置展开；相比之下，<code>@Pokemon_RL_system/fp/battle_bots/mcts_parallel</code> 通过 <code>prepare_battles()</code> 从先验分布采样 K 个一致的隐藏世界（隐藏后排、隐藏 EV/性格、隐藏道具），在各世界并行跑 MCTS 后聚合策略，能有效避免“押宝对手某一努力值线”的盲区。
+          </div>
+          <div class="fix-box">
+            <b>优化方案：</b>借鉴 <code>Pokemon_RL_system</code> 的 <code>team_sampler.py</code> 与 <code>poke_engine</code> 思路，在 CTS / 隐藏 EV 场景下，基于 <code>VGCBeliefTracker</code> 的速度区间 <code>[min_spe, max_spe]</code> 与后排概率采样 <b>N=5~8 个确定化世界</b>，对各世界支付矩阵按后验加权后再求解鲁棒零和 Nash 均衡！
+          </div>
+        </div>
+
+        <!-- P2-10 -->
+        <div class="issue-card p2" data-sev="p2">
+          <div class="issue-top">
+            <span class="issue-title">P2-10 · 遗憾值 (Regret) 目标函数错位与 Top-K 幸存者偏差</span>
+            <div><span class="tag p2">P2 评估偏差</span> <span class="tag fixed">口径已对齐</span> <span class="tag todo">全空间基准待补</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>源码定位：</b><code>outcome_projector.py:1039-1041</code> 原先用 <code>adaptive_risk_score</code> 选出 <code>best_ev_cand</code>，却用 <code>expected_outcome_score</code> 计算 <code>regret</code>，导致选择风险最优动作反而产生伪遗憾！此外，若 RL 与启发式同时漏掉某个精妙换人/守住防线，仅在 Top-6 候选内算出的 Regret 会误判为 <code>0.00 (Optimal)</code>。
+          </div>
+          <div class="fix-box">
+            <b>修复与深化：</b>本轮已统一 <code>best_ev_cand</code> 与 <code>regret</code> 均基于同一风险自适应目标计算，并修复 <code>_plan_to_sim_action</code> 硬编码 <code>switch_bench_idx=0</code> 的严重错位与补充对手换人/Mega 候选；离线复盘审计可增设“全合法动作暴力 1-ply 扫描”作为无偏最优基准线。
+          </div>
+        </div>
+
+        <!-- P2-11 -->
+        <div class="issue-card p2" data-sev="p2">
+          <div class="issue-top">
+            <span class="issue-title">P2-11 · Meta 环境评测小样本方差、先手席位偏置与循环破阵评估</span>
+            <div><span class="tag p2">P2 评估偏差</span> <span class="tag fixed">核心偏差已修</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>实证与源码定位：</b><code>outputs/meta/meta_results.json</code> 显示 <code>games_per_pair=2</code> 时，6 场对战就制造出 <b>1453 分 Elo 鸿沟</b>与全 0/全 1 的极端 Nash 权重；同时原 <code>MetaTournamentEvaluator</code> 始终固定 Team A=P1、Team B=P2（存在席位偏置），且 <code>web/app.py</code> 在评估破阵候选队时把候选队自己放进了 Nash 池中造成循环自证！
+          </div>
+          <div class="fix-box">
+            <b>修复与深化：</b>本轮已在 <code>evaluator.py</code> 落地 <b>P1/P2 换边对称评测</b>、在 <code>nash.py</code> 新增 <b>95% Wilson 置信区间</b>与非循环 <b>留出式 <code>evaluate_candidate_holdout()</code></b>。后续应引入 <b>UCB / Thompson Sampling 自适应对局分配</b>（悬殊对局少跑，接近 50/50 及高 Nash 权重对局自动追加至 CI 宽度 &lt; 0.15）。
+          </div>
+        </div>
+
+        <!-- P2-12 -->
+        <div class="issue-card p2" data-sev="p2">
+          <div class="issue-top">
+            <span class="issue-title">P2-12 · 底层协议/机制失真与 P1/P2 隐状态串扰（污染 RL 训练与评估）</span>
+            <div><span class="tag p2">P2 机制根基</span> <span class="tag fixed">已在本轮全量修复</span></div>
+          </div>
+          <div class="evidence-box">
+            <b>实证复现：</b>① <code>poke-env</code> 解析 <code>|-mega|</code> 错把基础种当进化石，把 <code>Garchomp-Mega-Z</code> 篡改为普通 <code>Garchomp-Mega</code>（速度 151→92、特性漂浮→沙之力），且 <code>detailschange</code> 丢弃对手形态 ID；② <code>sim_bridge.py</code> 吞掉 <code>|win|</code> 导致终局无法闭合；③ P1 与 P2 共享 <code>battle_tag</code> 互相覆写 <code>_battle_hidden</code> 与 <code>VGCBeliefTracker</code>；④ L1 预设违规配置双 Mega、Champions SP 速度边界沿用旧 EV 公式、6v6 赛制硬编码 4 只。
+          </div>
+          <div class="fix-box">
+            <b>已落地验证：</b>上述所有机制与状态同步缺陷均已在本轮彻底修复，并通过 <b>28/28 自动化测试</b>（含 <code>Garchomp-Mega-Z</code> 双向形态验证、单方限 1 Mega 全栈校验、14+ 步长对局完整保留与回溯）。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: BENCHMARK COMPARISON -->
+    <section id="sec-compare">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">4</span> 横向架构对标：本项目 vs @Pokemon_RL_system vs SOTA</h2>
+        <span class="pill violet">对标 Foul Play / IS-MCTS / AlphaStar / ReBeL</span>
+      </div>
+
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>技术维度</th>
+                <th>当前项目 <code>vgc_rl</code></th>
+                <th>参考项目 <code>@Pokemon_RL_system</code> (Foul Play)</th>
+                <th>前沿 SOTA (AlphaStar / ReBeL / PokeChamp)</th>
+                <th>本项目借鉴与演进抓手</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>游戏模式与动作空间</b></td>
+                <td>2v2 VGC 双打 + Champions Mega；自回归 <code>107×107</code> 分解 + 分层掩码</td>
+                <td>单打为主（<code>fp/battle.py</code>）；单槽动作枚举</td>
+                <td>多单位/组合动作采用 <b>Pointer + 自回归实体注意力</b>（AlphaStar）</td>
+                <td>保留分层掩码优势，将离散 107 槽位头升级为 <b>招式/目标 Pointer Head</b>。</td>
+              </tr>
+              <tr>
+                <td><b>前向仿真引擎速度</b></td>
+                <td>Node Showdown（15–20 steps/s 单进程）+ Python 简化推演树</td>
+                <td><b>Rust <code>poke-engine</code></b> + 并行多进程 MCTS（数千 rollout/秒）</td>
+                <td>C++/Rust/JAX 向量化环境（10K+ steps/s）</td>
+                <td>短期用 <b>16–32 并发 <code>ShowdownSimBridge</code></b>（400+ steps/s）；长期可 Cython/Rust 化快速前向评估器。</td>
+              </tr>
+              <tr>
+                <td><b>不完全信息处理</b></td>
+                <td>GRU 隐状态 + CTDE 后排监督 + 贝叶斯速度区间（本轮已接入协议速度反推）</td>
+                <td><code>check_speed_ranges</code> 行动顺序反推 + <b><code>team_sampler.py</code> 世界确定化采样</b> + 反向伤害推努力值</td>
+                <td>公共信念状态 PBS + 子博弈重求解（ReBeL）</td>
+                <td>已移植速度反推；下一步移植 <b>反向伤害推耐久/努力值</b> 与 <b>K-世界确定化采样</b>！</td>
+              </tr>
+              <tr>
+                <td><b>搜索与学习融合</b></td>
+                <td>2-3步零和 Nash Minimax（手工叶节点，未与 PPO 耦合）</td>
+                <td>并行 IS-MCTS / Expectiminimax（依赖启发式评估）</td>
+                <td><b>神经 Value 叶子 + 策略先验剪枝 + 搜索策略蒸馏回网络</b></td>
+                <td>打通双向闭环：校准神经 Critic 进叶子，2步 Nash 策略蒸馏进 PPO。</td>
+              </tr>
+              <tr>
+                <td><b>自博弈与评测严谨度</b></td>
+                <td>8 局小规模混合训练；本轮已补齐换边对称、Wilson CI 与留出破阵</td>
+                <td>基于天梯实战胜率 + <code>BattleStatsTracker</code> 长期统计</td>
+                <td><b>PFSP / PSRO 联赛</b> + Elo/Nash-Elo + 固定基准 + 校准度监控</td>
+                <td>升级为 BC 预热 → PFSP-PPO 联赛 → 固定 100 局 OTS/CTS 验证集选优。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: OPTIMIZATION SOLUTIONS -->
+    <section id="sec-solutions">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">5</span> 系统化优化解决方案（数学公式 × 架构图 × PyTorch 工程蓝图）</h2>
+        <span class="pill green">可直接落地的 4 大核心升级模块</span>
+      </div>
+
+      <div class="tab-bar">
+        <button class="btn active" data-sol="sol-arch">🧩 方案一：VGCNet v3 表征与网络重构</button>
+        <button class="btn" data-sol="sol-train">🚀 方案二：并行高吞吐 + BC预热 + PFSP-PPO</button>
+        <button class="btn" data-sol="sol-search">♟️ 方案三：ReBeL式搜索-学习双向闭环</button>
+        <button class="btn" data-sol="sol-eval">📐 方案四：校准评估与自适应 Meta 评测</button>
+      </div>
+
+      <!-- SOL 1 -->
+      <div id="sol-arch" class="tab-panel active">
+        <div class="grid-2">
+          <div class="card">
+            <h3>1.1 消除表征盲区 + 显式槽位路由 + Pointer 动作头</h3>
+            <p>针对 <b>P0-2 / P0-3</b>，将输入拆分为“连续数值特征 + 离散实体 ID”，并彻底弃用破坏空间结构的全局均值池化：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>离散身份嵌入层</b>：<code>SpeciesEmb(1500, 32)</code> + <code>AbilityEmb(350, 24)</code> + <code>ItemEmb(600, 20)</code> + <code>MoveEmb(950, 24)</code>（全部从内置 <code>vgc_database.sqlite</code> 词表生成，未知/CTS掩码统一映射至 <code>id=0 (&lt;UNK&gt;)</code>）。</li>
+              <li><b>类别编码修正</b>：将 Tera Type(20)、Status(7) 改为精确 One-Hot，消除线性序数伪影。</li>
+              <li><b>显式槽位上下文融合</b>：<code>ctx = Proj([g_out, my_act0, my_act1, opp_act0, opp_act1, mean(my_bench), mean(opp_bench)])</code>，让 Actor 清晰分辨左位、右位、敌左、敌右与后备。</li>
+              <li><b>Pointer 双线性招式/换人头</b>：Slot 0/1 动作不再预测死板的 0..106 索引，而是计算槽位隐向量 <code>q_slot</code> 与 <code>(move_token_i ⊕ target_token_j ⊕ gimmick_emb)</code> 的注意力点积——<b>天然置换等变，换招式顺序输出 100% 不变，并能零样本泛化到新 Champions Mega 形态！</b></li>
+            </ul>
+            <details>
+              <summary>展开查看 VGCNet v3 关键 PyTorch 结构伪代码</summary>
+<pre>class MonotonicQuantileAndCalibrationHead(nn.Module):
+    """保证 0% 分位数交叉 + 独立校准胜率概率头 (解决 P0-5)."""
+    def __init__(self, d_model: int, num_quantiles: int = 11):
+        super().__init__()
+        self.base_q0 = nn.Linear(d_model, 1)
+        self.deltas  = nn.Linear(d_model, num_quantiles - 1)
+        self.win_logit_head = nn.Linear(d_model, 1)  # 直接监督 P(win | h_t)
+
+    def forward(self, ctx: torch.Tensor):
+        q0 = self.base_q0(ctx)                                   # (B, 1)
+        gaps = F.softplus(self.deltas(ctx))                      # (B, N-1) &gt; 0
+        quantiles = torch.cat([q0, q0 + torch.cumsum(gaps, -1)], dim=-1)
+        win_prob = torch.sigmoid(self.win_logit_head(ctx).squeeze(-1))
+        return quantiles, win_prob</pre>
+            </details>
+          </div>
+
+          <div class="card">
+            <h3>1.2 零交叉单调分位数 Critic &amp; 独立胜率校准头</h3>
+            <p>针对实测 <b>100% 分位数交叉率</b> 与 <b>ECE = 0.487</b> 的严重失真（<b>P0-5</b>），将 Critic 重构为双任务头：</p>
+            <div class="math-box">
+              q<sub>0</sub>(h) = f<sub>0</sub>(h), &nbsp;&nbsp; q<sub>k</sub>(h) = q<sub>k-1</sub>(h) + softplus(Δ<sub>k</sub>(h)), &nbsp;&nbsp; ∀k ∈ {1..N-1}
+            </div>
+            <div class="math-box">
+              p<sub>win</sub>(h) = σ(w<sup>T</sup>h / T<sub>cal</sub>), &nbsp;&nbsp; ℒ<sub>critic</sub> = λ<sub>q</sub>·ℒ<sub>Huber-QR</sub>(q, G<sub>t</sub>) + λ<sub>w</sub>·BCE(p<sub>win</sub>, y<sub>win</sub>)
+            </div>
+            <ul style="margin:8px 0 0 18px;padding:0;">
+              <li><b>数学保证单调性</b>：<code>softplus &gt; 0</code> 使 <code>q_0 &lt; q_1 &lt; ... &lt; q_{10}</code> 恒成立，<code>CVaR_20</code>、<code>P90</code> 与 <code>std(Z)</code> 在训练与推理期语义严格一致；</li>
+              <li><b>真实胜率解耦</b>：<code>win_logit_head</code> 直接拟合终局胜负 <code>y_win ∈ {0, 1}</code>，再在独立验证集上执行 1 维温度缩放 <code>T_cal</code>（最小化 NLL），目标将 ECE 从 <code>0.487</code> 压至 <b>&lt; 0.04</b>、Brier Score 降至 <b>&lt; 0.16</b>！</li>
+            </ul>
+            <div class="callout success" style="margin-top:12px;">
+              <b>为什么这比 <code>sigmoid(1.15 * V)</code> 好一个数量级？</b><br>
+              残局 1v1 剩 10% 血且必胜时，塑形回报 V 可能仅 +0.5，但真实胜率是 99%；开局满血优势时 V=+0.5 真实胜率可能仅 62%。独立 BCE 胜率头能直接学会阶段相关的真实胜率映射！
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SOL 2 -->
+      <div id="sol-train" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h3>2.1 向量化 ShowdownSimBridge 并行采样架构（15×–30× 提速）</h3>
+            <p>针对 <b>P0-4</b>，彻底移除训练期对单连接 WebSocket 的依赖，复用本项目已极度成熟的 <code>ShowdownSimBridge</code> 构建多进程向量化环境 <code>VectorizedShowdownEnv(n_workers=16~32)</code>：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>无网络零端口冲突</b>：每个 Worker 通过 stdin/stdout 管道独立运行一个轻量 Node <code>showdown_sim_worker.js</code>，无需抢占 TCP 端口，支持 32 进程线性扩展；</li>
+              <li><b>实测吞吐推算</b>：单核 15–20 steps/s → 24 核并发 <b>360–480 steps/s</b>（约 40–55 场完整 VGC 对战/秒，<b>1 小时即可跑完 15 万局</b>！）；</li>
+              <li><b>批量配置升级</b>：将每轮 PPO 更新缓冲从 <code>4 局 (~35 步)</code> 提升至 <b><code>2,048–4,096 transitions</code></b>（约 250 局），配 Padding-Masked Chunked BPTT（chunk_len=16, burn_in=4）在 GPU 上全批量并行反传。</li>
+            </ul>
+            <details>
+              <summary>展开查看推荐 PPO 超参数对比表（旧配置 vs 专家推荐配置）</summary>
+              <table style="margin-top:8px;">
+                <thead><tr><th>超参数</th><th>当前默认</th><th>推荐优化配置</th><th>依据</th></tr></thead>
+                <tbody>
+                  <tr><td>Rollout 批量</td><td>4 局 (~35步)</td><td><b>2,048–4,096 步</b></td><td>降低优势估计方差，避免梯度噪声崩溃</td></tr>
+                  <tr><td>Minibatch / Epochs</td><td>64 / 4</td><td><b>256 (按对局分组) / 3</b></td><td>结合 <code>target_kl=0.025</code> 防过度更新</td></tr>
+                  <tr><td>Win / Shaping 权重</td><td>2.0 / (±3.0)</td><td><b>5.0 / 退火 1.0→0.1</b></td><td>确保赢下对局绝对主导中间血量塑形</td></tr>
+                  <tr><td>LR Schedule</td><td>固定 3e-4</td><td><b>Cosine 3e-4 → 3e-5 + Warmup</b></td><td>防止中后期策略熵坍缩或震荡</td></tr>
+                  <tr><td>Entropy Coef</td><td>固定 0.015</td><td><b>线性衰减 0.03 → 0.005</b></td><td>前期保探索，后期收敛至锐利纳什均衡</td></tr>
+                </tbody>
+              </table>
+            </details>
+          </div>
+
+          <div class="card">
+            <h3>2.2 三阶段课程训练：BC 预热 → PFSP-PPO 联赛 → KL 锚定</h3>
+            <p>针对 <b>P1-8</b>，直接从随机初始化做纯自博弈在 <code>107×107</code> 复杂双打中极难冷启动（当前 <code>ppo_best.pt</code> 就是明证）。采用 AlphaStar 验证的三阶段范式：</p>
+            <ol style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>Stage 1 — 行为克隆与搜索蒸馏冷启动 (BC / DAgger)</b>：<br>
+                利用并行 <code>ShowdownSimBridge</code> 采集 <b>10,000 局</b> <code>2-Ply Nash Minimax Teacher</code>（实测对启发式 83.3% 胜率！）及人类高分段 VGC/Champions 回放数据，以监督学习预训练 <code>VGCNet v3</code>（交叉熵策略 + 终局胜负 BCE 校准 + CTDE 后排监督）。预计 <b>30 分钟内即可让纯神经网络策略对启发式突破 60%–70% 胜率</b>！
+              </li>
+              <li><b>Stage 2 — 优先级虚拟自博弈联赛 (PFSP + Exploiter)</b>：<br>
+                维护按 Elo 追踪的历史快照池，每次开局以优先级概率抽样对手：
+                <div class="math-box" style="margin:6px 0;">P(opp<sub>j</sub>) ∝ f(1 - WR(π<sub>θ</sub>, opp<sub>j</sub>)), &nbsp;&nbsp; f(x) = x<sup>2</sup> (针对弱点) 或 x(1-x) (势均力敌)</div>
+                并加入相对 Stage 1 教师的 KL 正则项 <code>β_KL · D_KL(π_θ || π_BC)</code>（<code>β_KL = 0.02 → 0.002</code>）防止策略坍缩与遗忘基本战术（如守住、击掌奇袭、联防换人）。
+              </li>
+              <li><b>Stage 3 — 跨赛制 OTS/CTS 课程域随机化</b>：<br>
+                动态调度 <code>cts_dropout_prob: 0.15 → 0.50</code> 与多规则池（Reg I / Reg G / Champions Reg M-D / 6v6 Doubles OU），同步喂入 <code>observe_turn_protocol()</code> 速度反推观测，实现 OTS/CTS 与朱紫/冠军双机制统一泛化。
+              </li>
+            </ol>
+          </div>
+        </div>
+      </div>
+
+      <!-- SOL 3 -->
+      <div id="sol-search" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h3>3.1 打通搜索-学习双向闭环（ReBeL / AlphaZero 范式）</h3>
+            <p>针对 <b>P1-6 / P1-9</b>，将当前“手工叶节点 + 孤立搜索”升级为真正的高强度混合架构：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>方向 A（RL 赋能搜索）：</b>
+                ① 在 <code>MultiStepMinimaxPlanner._search_recursive()</code> 的叶节点，用校准后的神经 Critic <code>V_θ(s_L)</code> + <code>p_win(s_L)</code> 替代纯手工 <code>_evaluate_state</code>（兼顾长远残局与联防结构，消除短视）；
+                ② 在 depth ≥ 2 扩展分支时，用策略网络先验 <code>π_θ</code> 仅展开 Top-K 高先验联合动作 + 关键守住/换人防御动作，可将 Depth 3 推理延迟从 <b>2,920 ms 压降至 &lt; 400 ms</b>！
+              </li>
+              <li><b>方向 B（搜索反哺 RL）：</b>
+                在训练循环中，对每个关键回合（或 20% 采样步）运行 2步 Nash 推演得到改进的混合策略 <code>π*_Nash</code> 与博弈值 <code>v*_Nash</code>，以 ExIt / ReBeL 方式监督更新网络：
+                <div class="math-box">ℒ<sub>search-rl</sub> = - Σ<sub>a</sub> π*<sub>Nash</sub>(a|s) log π<sub>θ</sub>(a|s) + α · ℒ<sub>Huber-QR</sub>(q<sub>θ</sub>(s), v*<sub>Nash</sub>)</div>
+              </li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>3.2 借鉴 @Pokemon_RL_system 的确定化世界采样与反向推理</h3>
+            <p>参考 <code>Pokemon_RL_system/fp/battle_modifier.py</code> 与 <code>mcts_parallel/team_sampler.py</code> 的实战精华，补齐不完全信息推演的最后一块拼图：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>反向伤害努力值推断（Inverse Damage Calc）</b>：当对手技能命中我方或我方命中对手产生精确伤害 <code>damage_pct</code> 时，利用 16 段伤害区间反推对手攻/特攻/HP/耐久努力值区间，与本轮已实现的 <code>observe_turn_protocol()</code> 速度区间推断形成<b>攻防速全维贝叶斯收窄</b>！</li>
+              <li><b>K-世界确定化鲁棒纳什（Determinized IS-Nash）</b>：在 CTS 或速度线重叠局中，从当前 <code>BattleBeliefSnapshot</code> 采样 <code>K = 5</code> 个合法隐藏世界（不同隐藏后排组合、不同速线极端值/道具），对各世界的支付矩阵加权求和 <code>M̄ = Σ w_k M^(k)</code> 后再做 IESDS + 零和 Nash LP，彻底规避单一猜测翻车！</li>
+            </ul>
+            <div class="callout" style="margin-top:10px;">
+              <b>工程落地优势：</b>该模块完全复用现有的 <code>VGCBeliefTracker</code>、<code>MultiStepMinimaxPlanner</code> 与 <code>solve_zero_sum_nash</code>，无需重写游戏引擎即可在 CTS 闭表赛制下立竿见影地提升胜率与审计可信度。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SOL 4 -->
+      <div id="sol-eval" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h3>4.1 标准化、解耦的 RL 离线评估与校准套件</h3>
+            <p>彻底解决 <b>P1-8 / P2-10</b> 中的“拿训练噪声选 Best”、“无校准监控”、“Top-K 遗憾盲区”三大问题：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>固定基准评测套件（Eval Suite）</b>：独立于训练循环，每 N 次更新在固定随机种子与固定队伍池上执行换边对称评测：
+                <code>50局 vs Heuristic</code> + <code>30局 vs 2-Ply Nash</code> + <code>40局 vs 历史锚点快照</code>，分别汇报 <b>OTS / CTS</b> 与 <b>Reg I / Champions Reg M-D</b> 分项胜率与 95% Wilson CI。</li>
+              <li><b>概率校准看板（Reliability Monitoring）</b>：每次评估必算 <code>Brier Score</code>、<code>ECE (10-bin)</code>、<code>Log-Loss</code> 以及 <code>Quantile Crossing Rate</code>（目标恒为 <code>0.0%</code>）。</li>
+              <li><b>无偏全空间遗憾审计（Full-Space Regret）</b>：在离线复盘（PDF/JSON 报告）中，增加一层快速 1-ply 全合法动作向量化扫描作为“无偏参考上限”，避免 RL 与启发式同时遗漏精妙防线时误报 <code>Regret=0</code>。</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>4.2 自适应置信区间驱动的 L3 Meta 探索引擎</h3>
+            <p>针对 <b>P2-11</b>（<code>outputs/meta/meta_results.json</code> 2局导致 1453 Elo 失真），在已修复的换边对称 + Wilson CI + 留出式破阵基础上，进一步升级采样调度：</p>
+            <ul style="margin:6px 0 10px 18px;padding:0;">
+              <li><b>自适应预算分配（UCB / 信息增益调度）</b>：不再所有队伍对机械跑相同局数；先每对跑 4 局（2 P1 + 2 P2）热身，随后优先将剩余仿真预算动态分配给 <b>(a) 95% Wilson CI 最宽</b> 且 <b>(b) 涉及当前 Nash 支撑集（权重 &gt; 5%）</b> 的关键胶着对局，直至所有核心对局置信区间半宽 &lt; 8%！</li>
+              <li><b>Bootstrap Nash 权重置信区间</b>：对经验胜率矩阵执行 500 次 Beta 后验重采样并求解 Nash，输出每支队伍的均衡占比区间（如 <code>38% ± 9%</code>），彻底杜绝 2 局巧合导致的 <code>[0, 0, 1, 0]</code> 虚假垄断结论。</li>
+              <li><b>并行 Meta 仿真</b>：将 <code>MetaTournamentEvaluator</code> 从串行 WebSocket 迁移至并行 <code>ShowdownSimBridge</code> 池，使 6 队 15 对 × 20 局 = 300 局高精度循环赛在 <b>15 秒内</b>完成！</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: ROADMAP -->
+    <section id="sec-roadmap">
+      <div class="sec-hdr">
+        <h2><span class="sec-num">6</span> 分阶段工程实施路线图与预期指标收益</h2>
+        <span class="pill blue">从「规则兜底」进化为「超人类自博弈 VGC RL」</span>
+      </div>
+
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>实施阶段</th>
+                <th>核心改造交付物</th>
+                <th>针对问题</th>
+                <th>纯 RL vs 启发式</th>
+                <th>校准 ECE / 交叉率</th>
+                <th>采样吞吐 / 3步延迟</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag fixed">Phase 0 · 已完成</span><br><b>机制与底层止血</b></td>
+                <td>① 单次 Mega 全栈强制 + <code>Garchomp-Mega-Z</code> 精准同步；② 终局 <code>|win|</code> 闭合 + 无限回合审计流导航；③ 序列 BPTT PPO + KL 早停 + Ng 势能塑形；④ 换边对称 + Wilson CI + 留出式 Meta 评估 + 速度反推。</td>
+                <td>P0-1, P1-7, P2-10, P2-11, P2-12</td>
+                <td>基线 0%<br><span style="color:var(--muted);">(权重尚未重训)</span></td>
+                <td>0.487 / 100%<br><span style="color:var(--muted);">(结构已就绪)</span></td>
+                <td>15 steps/s<br>2,920 ms</td>
+              </tr>
+              <tr>
+                <td><span class="tag p0">Phase 1 · 1周内</span><br><b>表征重构 + 并行BC预热</b></td>
+                <td>① 落地 <b>VGCNet v3</b>（特性/道具/种类/招式 Embedding + 显式槽位路由 + Pointer 动作头 + 单调无交叉分位数 + 独立胜率 BCE 头）；② <code>VectorizedShowdownEnv</code>（24 并发 Bridge）；③ 用 2-Ply Nash 教师跑 10,000 局 BC 预热。</td>
+                <td>P0-2, P0-3, P0-4, P0-5</td>
+                <td><b style="color:var(--cyan);">60% – 72%</b></td>
+                <td><b style="color:var(--green);">&lt; 0.06 / 0.0%</b></td>
+                <td><b>350–450 steps/s</b><br>~900 ms</td>
+              </tr>
+              <tr>
+                <td><span class="tag p1">Phase 2 · 2–3周</span><br><b>PFSP 联赛 + 固定基准</b></td>
+                <td>① 大批量 Chunked-BPTT PPO（4,096 transitions/update）+ PFSP 快照联赛 + KL-to-BC 锚定 + 奖励退火；② 100 局 OTS/CTS 固定验证套件 + Elo 排行榜；③ 并行自适应 Wilson CI Meta 引擎。</td>
+                <td>P1-7, P1-8, P2-11</td>
+                <td><b style="color:var(--green);">80% – 90%</b></td>
+                <td><b style="color:var(--green);">&lt; 0.04 / 0.0%</b></td>
+                <td><b>450+ steps/s</b><br>~600 ms</td>
+              </tr>
+              <tr>
+                <td><span class="tag todo">Phase 3 · 中长期</span><br><b>ReBeL 搜索-学习闭环</b></td>
+                <td>① 神经 Critic 接入多步 Nash 叶节点 + 策略先验剪枝；② 移植 <code>Pokemon_RL_system</code> 反向伤害推努力值 + K-世界确定化 IS-Nash；③ 搜索策略持续蒸馏回网络，冲击人类高分段（1750+ Showdown Elo）。</td>
+                <td>P1-6, P1-9, P2-10</td>
+                <td><b style="color:var(--violet);">92%+ (纯RL)<br>96%+ (RL+Nash)</b></td>
+                <td><b style="color:var(--green);">&lt; 0.03 / 0.0%</b></td>
+                <td><b>1000+ steps/s</b><br><b>&lt; 350 ms (3步)</b></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>生成自 <b>Antigravity RL &amp; Software Engineering Audit</b> · 项目路径: <code>e:\Pokemon tools battle</code> (<code>vgc_rl</code>)</div>
+      <div>实证基准: 26 局纯 PPO + 6 局 RL+2步Nash 实测 · 自动化回归套件: 28/28 通过 · 生成时间: 2026-12-30</div>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      // 1. Theme toggle
+      const themeBtn = document.getElementById("btn-theme");
+      themeBtn.addEventListener("click", () => {
+        document.body.classList.toggle("light");
+        themeBtn.textContent = document.body.classList.contains("light")
+          ? "🌙 切换暗色主题"
+          : "☀️ 切换亮色/暗色";
+      });
+
+      // 2. Severity filter for 12 issues
+      const filterBtns = document.querySelectorAll("[data-filter]");
+      const issueCards = document.querySelectorAll(".issue-card");
+      filterBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          filterBtns.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          const f = btn.dataset.filter;
+          issueCards.forEach((card) => {
+            card.classList.toggle("hidden", f !== "all" && card.dataset.sev !== f);
+          });
+        });
+      });
+
+      // 3. Optimization tabs
+      const solBtns = document.querySelectorAll("[data-sol]");
+      const solPanels = document.querySelectorAll(".tab-panel");
+      solBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          solBtns.forEach((b) => b.classList.remove("active"));
+          solPanels.forEach((p) => p.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById(btn.dataset.sol).classList.add("active");
+        });
+      });
+
+      // 4. Render 8-Axis Radar Chart (Pure SVG)
+      function renderRadar() {
+        const svg = document.getElementById("radar-svg");
+        const cx = 230, cy = 180, R = 122;
+        const axes = [
+          "状态表征",
+          "动作分解与掩码",
+          "不完全信息信念",
+          "分布价值与风险",
+          "PPO/BPTT稳定性",
+          "自博弈与联赛",
+          "搜索-学习耦合",
+          "评估与统计严谨"
+        ];
+        const series = [
+          { name: "design", color: "#38bdf8", fill: "rgba(56,189,248,0.18)", vals: [6.5, 9.2, 8.2, 8.4, 7.5, 6.8, 7.4, 8.2] },
+          { name: "current", color: "#ef4444", fill: "rgba(239,68,68,0.22)", vals: [3.5, 8.5, 4.0, 2.0, 2.5, 2.0, 2.5, 3.8] },
+          { name: "target", color: "#22c55e", fill: "rgba(34,197,94,0.10)", vals: [9.2, 9.5, 9.0, 9.3, 9.0, 9.0, 9.2, 9.4] }
+        ];
+        const n = axes.length;
+        const pt = (i, r) => {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          return [cx + r * Math.cos(ang), cy + r * Math.sin(ang)];
+        };
+        let html = "";
+        // Concentric grid rings (2, 4, 6, 8, 10)
+        [0.2, 0.4, 0.6, 0.8, 1.0].forEach((lvl) => {
+          const pts = axes.map((_, i) => pt(i, R * lvl).map((v) => v.toFixed(1)).join(",")).join(" ");
+          html += `<polygon points="${pts}" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="1" />`;
+          const [lx, ly] = pt(0, R * lvl);
+          html += `<text x="${(lx + 4).toFixed(1)}" y="${(ly + 3).toFixed(1)}" font-size="9.5" class="svg-muted">${Math.round(lvl * 10)}</text>`;
+        });
+        // Spokes & labels
+        axes.forEach((lbl, i) => {
+          const [x2, y2] = pt(i, R);
+          html += `<line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="rgba(148,163,184,0.22)" stroke-width="1" />`;
+          const [tx, ty] = pt(i, R + 22);
+          const anchor = Math.abs(tx - cx) < 12 ? "middle" : (tx > cx ? "start" : "end");
+          html += `<text x="${tx.toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="${anchor}" font-size="11.5" font-weight="700">${lbl}</text>`;
+        });
+        // Series polygons
+        series.forEach((s) => {
+          const pts = s.vals.map((v, i) => pt(i, (v / 10) * R).map((x) => x.toFixed(1)).join(",")).join(" ");
+          html += `<polygon points="${pts}" fill="${s.fill}" stroke="${s.color}" stroke-width="2.2" stroke-dasharray="${s.name === "target" ? "5 3" : ""}" />`;
+          s.vals.forEach((v, i) => {
+            const [px, py] = pt(i, (v / 10) * R);
+            html += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.2" fill="${s.color}" />`;
+          });
+        });
+        svg.innerHTML = html;
+      }
+
+      // 5. Render Winrate Bar Chart with 95% Wilson CI Error Bars
+      function renderBenchChart() {
+        const svg = document.getElementById("bench-svg");
+        const rows = [
+          { lbl: "纯PPO vs 随机 (Reg I)", wr: 0.50, lo: 0.237, hi: 0.763, col: "#f59e0b", note: "5/10" },
+          { lbl: "纯PPO vs 启发式 (Reg I)", wr: 0.00, lo: 0.000, hi: 0.278, col: "#ef4444", note: "0/10" },
+          { lbl: "纯PPO vs 启发式 (Champions)", wr: 0.00, lo: 0.000, hi: 0.390, col: "#ef4444", note: "0/6" },
+          { lbl: "Advisor(2步Nash) vs 启发式", wr: 0.833, lo: 0.436, hi: 0.970, col: "#22c55e", note: "5/6" }
+        ];
+        const x0 = 178, w = 240, rowH = 42, top = 18;
+        let html = "";
+        [0, 0.25, 0.5, 0.75, 1.0].forEach((t) => {
+          const x = x0 + t * w;
+          html += `<line x1="${x}" y1="${top - 6}" x2="${x}" y2="${top + rows.length * rowH - 8}" stroke="rgba(148,163,184,${t === 0.5 ? "0.48" : "0.18"})" stroke-dasharray="${t === 0.5 ? "4 3" : ""}" />`;
+          html += `<text x="${x}" y="${top + rows.length * rowH + 6}" text-anchor="middle" font-size="10" class="svg-muted">${Math.round(t * 100)}%</text>`;
+        });
+        rows.forEach((r, i) => {
+          const y = top + i * rowH;
+          const bw = Math.max(4, r.wr * w);
+          const xLo = x0 + r.lo * w;
+          const xHi = x0 + r.hi * w;
+          const cy = y + 12;
+          html += `<text x="${x0 - 8}" y="${cy + 4}" text-anchor="end" font-size="11.5" font-weight="600">${r.lbl}</text>`;
+          html += `<rect x="${x0}" y="${y + 2}" width="${bw.toFixed(1)}" height="20" rx="4" fill="${r.col}" opacity="0.85" />`;
+          // Wilson 95% CI whisker
+          html += `<line x1="${xLo.toFixed(1)}" y1="${cy}" x2="${xHi.toFixed(1)}" y2="${cy}" stroke="#e2e8f0" stroke-width="2" />`;
+          html += `<line x1="${xLo.toFixed(1)}" y1="${cy - 5}" x2="${xLo.toFixed(1)}" y2="${cy + 5}" stroke="#e2e8f0" stroke-width="2" />`;
+          html += `<line x1="${xHi.toFixed(1)}" y1="${cy - 5}" x2="${xHi.toFixed(1)}" y2="${cy + 5}" stroke="#e2e8f0" stroke-width="2" />`;
+          html += `<text x="${(x0 + w + 8).toFixed(1)}" y="${cy + 4}" font-size="11.5" font-weight="700">${(r.wr * 100).toFixed(1)}% (${r.note})</text>`;
+        });
+        svg.innerHTML = html;
+      }
+
+      // 6. Render Latency + Parameter Composition Chart
+      function renderParamAndLatency() {
+        const svg = document.getElementById("param-svg");
+        // Top half: Parameter stacked bar (514,055 total)
+        const mods = [
+          { lbl: "Transformer (51.5%)", pct: 0.515, col: "#3b82f6" },
+          { lbl: "GRU Belief (19.3%)", pct: 0.193, col: "#a78bfa" },
+          { lbl: "Context/Heads (22.8%)", pct: 0.228, col: "#38bdf8" },
+          { lbl: "Proj/Quantile (6.4%)", pct: 0.064, col: "#22c55e" }
+        ];
+        let html = `<text x="4" y="14" font-size="11" font-weight="700" class="svg-muted">参数分布 (总计 514,055 参数 · ~2.08 MB):</text>`;
+        let curX = 4, totalW = 472;
+        mods.forEach((m) => {
+          const segW = m.pct * totalW;
+          html += `<rect x="${curX.toFixed(1)}" y="20" width="${segW.toFixed(1)}" height="18" fill="${m.col}" rx="2" />`;
+          curX += segW + 1;
+        });
+        let legX = 4;
+        mods.forEach((m) => {
+          html += `<rect x="${legX}" y="44" width="8" height="8" rx="2" fill="${m.col}" />`;
+          html += `<text x="${legX + 12}" y="52" font-size="10.2" class="svg-muted">${m.lbl}</text>`;
+          legX += 118;
+        });
+
+        // Bottom half: Search Latency Bars
+        const lats = [
+          { lbl: "Depth 1 (1步MC)", ms: 293.3, col: "#22c55e" },
+          { lbl: "Depth 2 (2步Nash)", ms: 509.2, col: "#38bdf8" },
+          { lbl: "Depth 3 (3步深搜)", ms: 2920.0, col: "#ef4444" }
+        ];
+        html += `<text x="4" y="72" font-size="11" font-weight="700" class="svg-muted">单回合分析延迟对比 (CPU实测):</text>`;
+        lats.forEach((d, idx) => {
+          const x = 4 + idx * 160;
+          const barW = Math.min(148, Math.max(16, (d.ms / 3000) * 148));
+          html += `<text x="${x}" y="89" font-size="10.5" font-weight="600">${d.lbl}: ${d.ms.toFixed(0)}ms</text>`;
+          html += `<rect x="${x}" y="94" width="148" height="12" rx="4" fill="rgba(148,163,184,0.16)" />`;
+          html += `<rect x="${x}" y="94" width="${barW.toFixed(1)}" height="12" rx="4" fill="${d.col}" />`;
+        });
+        svg.innerHTML = html;
+      }
+
+      renderRadar();
+      renderBenchChart();
+      renderParamAndLatency();
+    })();
+  </script>
+</body>
+</html>

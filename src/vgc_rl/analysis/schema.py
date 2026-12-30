@@ -36,6 +36,7 @@ class PokemonSnapshot:
     ability_zh: Optional[str] = None
     moves_zh: list[str] = field(default_factory=list)
     revealed: bool = True
+    is_mega: bool = False
 
 
 @dataclass
@@ -61,6 +62,9 @@ class BoardSnapshot:
     fields_zh: list[str] = field(default_factory=list)
     my_side_conditions_zh: list[str] = field(default_factory=list)
     opp_side_conditions_zh: list[str] = field(default_factory=list)
+    my_used_mega: bool = False
+    opp_used_mega: bool = False
+    gimmick_mode: str = "tera"
 
 
 @dataclass
@@ -314,6 +318,9 @@ class BattleAnalysisDocument:
                 fields_zh=list(d.get("fields_zh", [])),
                 my_side_conditions_zh=list(d.get("my_side_conditions_zh", [])),
                 opp_side_conditions_zh=list(d.get("opp_side_conditions_zh", [])),
+                my_used_mega=bool(d.get("my_used_mega", False)),
+                opp_used_mega=bool(d.get("opp_used_mega", False)),
+                gimmick_mode=str(d.get("gimmick_mode", "tera")),
             )
 
         decisions: list[DecisionRecord] = []

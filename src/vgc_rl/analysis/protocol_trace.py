@@ -985,11 +985,11 @@ def extract_turn_execution_and_rng(
     )
 
     return {
-        "action_order_zh": action_order_zh[:24],
-        "action_order_en": action_order_en[:24],
-        "rng_events_zh": rng_events_zh[:20],
-        "rng_events_en": rng_events_en[:20],
-        "rng_details": rng_details[:24],
+        "action_order_zh": action_order_zh[:120],
+        "action_order_en": action_order_en[:120],
+        "rng_events_zh": rng_events_zh[:100],
+        "rng_events_en": rng_events_en[:100],
+        "rng_details": rng_details[:100],
         "rng_summary_zh": rng_summary_zh,
         "rng_summary_en": rng_summary_en,
         "opp_slot0_zh": f"左位: {p2_s0_zh}" if p2_s0_zh else "",

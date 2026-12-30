@@ -37,7 +37,7 @@ from vgc_rl.env.action_space import ACTION_DIM
 from vgc_rl.env.observation import NUM_SLOTS_PER_SIDE
 from vgc_rl.env.vgc_env import VGCDoublesEnv
 from vgc_rl.teams import PoolTeamBuilder, TeamPool
-from vgc_rl.vgc_mechanics import get_merged_opponent_roster
+from vgc_rl.vgc_mechanics import get_format_brought_size, get_merged_opponent_roster
 
 
 @dataclass
@@ -63,23 +63,26 @@ class UpdateMetrics:
     batch_transitions: int
     belief_loss: float = 0.0
     mean_value_std: float = 0.0
+    approx_kl: float = 0.0
+    clip_fraction: float = 0.0
 
 
 def _extract_privileged_opp_brought_target(
     own_battle: DoubleBattle,
     opp_battle: DoubleBattle,
 ) -> tuple[np.ndarray, float]:
-    """CTDE privileged label: which 4 of `own_battle`'s 6 opponent roster slots did `opp_battle` actually bring?"""
+    """CTDE privileged label: which brought roster slots did `opp_battle` actually bring?"""
     target = np.zeros(NUM_SLOTS_PER_SIDE, dtype=np.float32)
     if own_battle.teampreview or opp_battle.teampreview:
         return target, 0.0
 
+    brought_size = get_format_brought_size(own_battle)
     opp_brought_bases = {
         (m.base_species or m.species).lower()
         for m in opp_battle.team.values()
         if m.selected_in_teampreview
     }
-    if len(opp_brought_bases) < 4:
+    if len(opp_brought_bases) < min(4, brought_size):
         return target, 0.0
 
     opp_roster = get_merged_opponent_roster(own_battle)
@@ -106,6 +109,7 @@ class _TrajectoryBuffer:
         self.advantages: list[float] = []
         self.opp_brought_target: list[np.ndarray] = []
         self.opp_brought_valid: list[float] = []
+        self.episode_slices: list[tuple[int, int]] = []
 
     def __len__(self) -> int:
         return len(self.obs)
@@ -123,6 +127,7 @@ class _TrajectoryBuffer:
         self.advantages.clear()
         self.opp_brought_target.clear()
         self.opp_brought_valid.clear()
+        self.episode_slices.clear()
 
     def add_episode(
         self,
@@ -132,6 +137,7 @@ class _TrajectoryBuffer:
     ) -> None:
         if not ep_steps:
             return
+        start_idx = len(self.obs)
         n = len(ep_steps)
         adv = np.zeros(n, dtype=np.float32)
         last_gae = 0.0
@@ -154,6 +160,7 @@ class _TrajectoryBuffer:
             self.returns.append(float(adv[t] + step["value"]))
             self.opp_brought_target.append(step["opp_brought_target"])
             self.opp_brought_valid.append(float(step["opp_brought_valid"]))
+        self.episode_slices.append((start_idx, len(self.obs)))
 
 
 class AutoregressivePPOTrainer:
@@ -398,25 +405,74 @@ class AutoregressivePPOTrainer:
 
         self.policy.train()
         bsz = min(self.ppo_config.minibatch_size, n)
+        ep_slices = list(self.buffer.episode_slices) or [(0, n)]
         policy_losses: list[float] = []
         value_losses: list[float] = []
         belief_losses: list[float] = []
         entropies: list[float] = []
         value_stds: list[float] = []
+        approx_kls: list[float] = []
+        clip_fracs: list[float] = []
+        target_kl = 0.03
 
         for _ in range(self.ppo_config.ppo_epochs):
-            perm = torch.randperm(n, device=self.device)
-            for start in range(0, n, bsz):
-                idx = perm[start : start + bsz]
-                new_logp, entropy, quantiles, values, opp_logits = self.policy.evaluate_actions_full(
-                    obs_t[idx],
-                    a0_t[idx],
-                    a1_t[idx],
-                    mask0_t[idx],
-                    mask1_t[idx],
-                    hidden=hidden_t[idx],
-                )
-                ratio = torch.exp(torch.clamp(new_logp - old_logp_t[idx], -20.0, 20.0))
+            # Shuffle whole episodes & group into minibatches for exact sequential Recurrent BPTT
+            # (eliminates stale rollout hidden states and propagates gradients across battle turns!)
+            ep_order = list(range(len(ep_slices)))
+            self._rng.shuffle(ep_order)
+            mb_groups: list[list[tuple[int, int]]] = []
+            cur_group: list[tuple[int, int]] = []
+            cur_cnt = 0
+            for ei in ep_order:
+                sl = ep_slices[ei]
+                cur_group.append(sl)
+                cur_cnt += (sl[1] - sl[0])
+                if cur_cnt >= bsz:
+                    mb_groups.append(cur_group)
+                    cur_group = []
+                    cur_cnt = 0
+            if cur_group:
+                mb_groups.append(cur_group)
+
+            epoch_kl_exceeded = False
+            for group in mb_groups:
+                logp_parts: list[torch.Tensor] = []
+                ent_parts: list[torch.Tensor] = []
+                q_parts: list[torch.Tensor] = []
+                val_parts: list[torch.Tensor] = []
+                opp_parts: list[torch.Tensor] = []
+                idx_list: list[int] = []
+                for s_i, e_i in group:
+                    lp_s, en_s, q_s, v_s, opp_s = self.policy.evaluate_episode_sequence(
+                        obs_t[s_i:e_i],
+                        a0_t[s_i:e_i],
+                        a1_t[s_i:e_i],
+                        mask0_t[s_i:e_i],
+                        mask1_t[s_i:e_i],
+                        init_hidden=None,
+                    )
+                    logp_parts.append(lp_s)
+                    ent_parts.append(en_s)
+                    q_parts.append(q_s)
+                    val_parts.append(v_s)
+                    opp_parts.append(opp_s)
+                    idx_list.extend(range(s_i, e_i))
+
+                idx = torch.tensor(idx_list, dtype=torch.long, device=self.device)
+                new_logp = torch.cat(logp_parts, dim=0)
+                entropy = torch.cat(ent_parts, dim=0)
+                quantiles = torch.cat(q_parts, dim=0)
+                values = torch.cat(val_parts, dim=0)
+                opp_logits = torch.cat(opp_parts, dim=0)
+
+                log_ratio = torch.clamp(new_logp - old_logp_t[idx], -20.0, 20.0)
+                ratio = torch.exp(log_ratio)
+                with torch.no_grad():
+                    kl_val = float(((ratio - 1.0) - log_ratio).mean().item())
+                    cf_val = float((torch.abs(ratio - 1.0) > self.ppo_config.clip_eps).float().mean().item())
+                approx_kls.append(kl_val)
+                clip_fracs.append(cf_val)
+
                 surr1 = ratio * adv_t[idx]
                 surr2 = torch.clamp(
                     ratio, 1.0 - self.ppo_config.clip_eps, 1.0 + self.ppo_config.clip_eps
@@ -457,6 +513,12 @@ class AutoregressivePPOTrainer:
                 entropies.append(float(ent_mean.item()))
                 value_stds.append(float(quantiles.detach().std(dim=-1).mean().item()))
 
+                if kl_val > 1.5 * target_kl:
+                    epoch_kl_exceeded = True
+                    break
+            if epoch_kl_exceeded:
+                break
+
         self.buffer.clear()
         self._update_count += 1
 
@@ -475,6 +537,8 @@ class AutoregressivePPOTrainer:
             batch_transitions=n,
             belief_loss=float(np.mean(belief_losses)),
             mean_value_std=float(np.mean(value_stds)),
+            approx_kl=float(np.mean(approx_kls)) if approx_kls else 0.0,
+            clip_fraction=float(np.mean(clip_fracs)) if clip_fracs else 0.0,
         )
         self.update_history.append(um)
         return um

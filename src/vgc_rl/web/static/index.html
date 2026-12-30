@@ -108,14 +108,25 @@
 
           <div class="card">
             <div class="card-title">
-              <span data-i18n="sim_feed_title">📜 实时回合战报、双方出招顺序与随机数 (RNG) 审计流</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span data-i18n="sim_feed_title">📜 实时回合战报、双方出招顺序与随机数 (RNG) 审计流</span>
+                <span id="sim-feed-count-badge" class="pill">0</span>
+              </div>
               <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                <select id="sim-feed-filter" class="btn sm" style="padding:3px 6px;">
+                  <option value="all" data-i18n="opt_feed_all">全部回合</option>
+                  <option value="rng" data-i18n="opt_feed_rng">仅含关键RNG</option>
+                  <option value="key" data-i18n="opt_feed_key">仅看高遗憾/关键</option>
+                </select>
+                <button id="btn-feed-order" class="btn sm" data-i18n="btn_feed_order_desc">⬇ 最新优先</button>
+                <button id="btn-feed-unbounded" class="btn sm" data-i18n="btn_feed_unbounded_off">⤢ 完整高度</button>
                 <button id="btn-sim-undo-last" class="btn sm purple" style="display:none;" data-i18n="btn_undo_last">⏪ 回溯上一步</button>
                 <button id="btn-feed-expand-all" class="btn sm" data-i18n="btn_expand_all">📂 全部展开</button>
                 <button id="btn-feed-collapse-all" class="btn sm" data-i18n="btn_collapse_all">📁 全部收起</button>
               </div>
             </div>
             <div class="mon-meta" style="margin:-4px 0 8px 0;" data-i18n="sim_feed_sub"></div>
+            <div id="sim-turn-nav" class="turn-nav-strip" style="display:none;"></div>
             <div id="sim-turn-feed" class="turn-feed-scroll" data-i18n="sim_feed_empty">暂无已执行回合</div>
           </div>
         </div>
@@ -212,7 +223,7 @@
               <span id="sc-preset-desc" class="mon-meta"></span>
             </div>
             <div class="env-controls-grid">
-              <div><label class="mon-meta" data-i18n="lbl_turn">回合</label><input id="sc-turn" type="number" min="1" max="30" value="2" style="width:100%;" /></div>
+              <div><label class="mon-meta" data-i18n="lbl_turn">回合</label><input id="sc-turn" type="number" min="1" max="99" value="2" style="width:100%;" /></div>
               <div>
                 <label class="mon-meta" data-i18n="lbl_weather_turns">天气 & 剩余回合</label>
                 <div style="display:flex;gap:4px;">
@@ -249,6 +260,8 @@
                 <label><input type="checkbox" id="sc-opp-ls" /> <span data-i18n="chk_opp_ls">敌光墙</span></label>
                 <label><input type="checkbox" id="sc-my-tera-used" /> <span data-i18n="chk_my_tera">己已太晶</span></label>
                 <label><input type="checkbox" id="sc-opp-tera-used" /> <span data-i18n="chk_opp_tera">敌已太晶</span></label>
+                <label><input type="checkbox" id="sc-my-mega-used" /> <span data-i18n="chk_my_mega">己已Mega</span></label>
+                <label><input type="checkbox" id="sc-opp-mega-used" /> <span data-i18n="chk_opp_mega">敌已Mega</span></label>
               </div>
             </div>
             <div id="sc-mons-editor" style="margin-top:10px;"></div>

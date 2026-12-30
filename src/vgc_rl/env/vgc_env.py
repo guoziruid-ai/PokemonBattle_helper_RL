@@ -16,7 +16,7 @@ from poke_env.teambuilder import Teambuilder
 from vgc_rl.config import EnvConfig
 from vgc_rl.env.action_space import JointMaskTable, compute_joint_mask_table
 from vgc_rl.env.observation import OBS_DIM, VGCStateEncoder
-from vgc_rl.vgc_mechanics import VGC_BROUGHT_TEAM_SIZE, get_revealed_opponent_mons
+from vgc_rl.vgc_mechanics import get_format_brought_size, get_revealed_opponent_mons
 
 
 class VGCDoublesEnv(DoublesEnv):
@@ -98,10 +98,12 @@ class VGCDoublesEnv(DoublesEnv):
         return self.encoder.encode(battle)
 
     def calc_reward(self, battle: AbstractBattle) -> float:
-        """VGC Bring-6-Pick-4 accurate dense + terminal reward shaping.
+        """Format-accurate dense potential-based + terminal reward shaping.
 
-        Unlike poke-env's default helper (which assumes 6 active Pokemon and counts the 2
-        unbrought bench mons), this tracks strictly the 4 brought VGC Pokemon on each side.
+        Tracks strictly the brought Pokemon per side (4 in VGC, 6 in Doubles OU) and separates
+        potential-based intermediate shaping ``gamma * Phi(s') - Phi(s)`` (policy-invariant under
+        Ng et al., 1999) from the terminal win/loss reward so intermediate shaping cannot induce
+        stalling bias or override terminal victory incentives.
         """
         if battle not in self._reward_buffer:
             self._reward_buffer[battle] = 0.0
@@ -110,46 +112,53 @@ class VGCDoublesEnv(DoublesEnv):
         if battle.teampreview:
             return 0.0
 
+        brought_size = get_format_brought_size(battle if isinstance(battle, DoubleBattle) else None)
         brought_own = [m for m in battle.team.values() if m.selected_in_teampreview]
-        if len(brought_own) < VGC_BROUGHT_TEAM_SIZE:
-            brought_own = list(battle.team.values())[:VGC_BROUGHT_TEAM_SIZE]
+        if len(brought_own) < brought_size:
+            brought_own = list(battle.team.values())[:brought_size]
 
         hp_w = self.env_config.hp_reward_weight
         faint_w = self.env_config.faint_reward_weight
         win_w = self.env_config.win_reward
 
-        current_value = 0.0
-        for mon in brought_own[:VGC_BROUGHT_TEAM_SIZE]:
-            current_value += (0.0 if mon.fainted else float(mon.current_hp_fraction)) * hp_w
+        phi = 0.0
+        for mon in brought_own[:brought_size]:
+            phi += (0.0 if mon.fainted else float(mon.current_hp_fraction)) * hp_w
             if mon.fainted:
-                current_value -= faint_w
+                phi -= faint_w
 
-        opp_revealed = get_revealed_opponent_mons(battle)
-        for mon in opp_revealed[:VGC_BROUGHT_TEAM_SIZE]:
-            current_value -= (0.0 if mon.fainted else float(mon.current_hp_fraction)) * hp_w
+        opp_revealed = get_revealed_opponent_mons(battle) if isinstance(battle, DoubleBattle) else list(battle.opponent_team.values())
+        for mon in opp_revealed[:brought_size]:
+            phi -= (0.0 if mon.fainted else float(mon.current_hp_fraction)) * hp_w
             if mon.fainted:
-                current_value += faint_w
+                phi += faint_w
         # Unrevealed brought opposing mons are at full HP (1.0)
-        unrevealed_opp = max(0, VGC_BROUGHT_TEAM_SIZE - len(opp_revealed))
-        current_value -= unrevealed_opp * hp_w
+        unrevealed_opp = max(0, brought_size - len(opp_revealed))
+        phi -= unrevealed_opp * hp_w
 
-        if battle.won:
-            current_value += win_w
-        elif battle.lost:
-            current_value -= win_w
+        prev_phi = self._reward_buffer[battle]
+        gamma = 0.99
+        if battle.finished:
+            # Strict Ng et al. (1999) potential-based shaping: Phi(s_T) = 0 at terminal states so
+            # discounted return telescopes purely to terminal win/loss reward - Phi(s_0).
+            terminal_r = win_w if battle.won else (-win_w if battle.lost else 0.0)
+            reward = terminal_r - prev_phi
+            self._reward_buffer[battle] = 0.0
+            return float(reward)
 
-        delta = current_value - self._reward_buffer[battle]
-        self._reward_buffer[battle] = current_value
-        return float(delta)
+        shaping = gamma * phi - prev_phi
+        self._reward_buffer[battle] = phi
+        return float(shaping)
 
     @staticmethod
     def calc_term_trunc(battle: AbstractBattle) -> tuple[bool, bool]:
-        """VGC-accurate termination: 4 faints on either side is natural termination (not truncation)."""
+        """Format-accurate termination: brought_size faints on either side is natural termination."""
         if not battle.finished:
             return False, False
+        brought_size = get_format_brought_size(battle if isinstance(battle, DoubleBattle) else None)
         own_fainted = sum(1 for m in battle.team.values() if m.fainted)
         opp_fainted = sum(1 for m in battle.opponent_team.values() if m.fainted)
-        if (own_fainted >= VGC_BROUGHT_TEAM_SIZE) != (opp_fainted >= VGC_BROUGHT_TEAM_SIZE):
+        if (own_fainted >= brought_size) != (opp_fainted >= brought_size):
             return True, False
         if battle.won is not None:
             return True, False

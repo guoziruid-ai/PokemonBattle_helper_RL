@@ -277,3 +277,46 @@ def evaluate_candidate_against_meta(
         best_matchup=(meta.team_ids[best_i], float(wr[best_i])),
         worst_matchup=(meta.team_ids[worst_i], float(wr[worst_i])),
     )
+
+
+def wilson_interval(wins: float, games: int, z: float = 1.96) -> tuple[float, float]:
+    """95% binomial Wilson score confidence interval for small-sample matchup winrates."""
+    if games <= 0:
+        return 0.0, 1.0
+    p = float(np.clip(wins / float(games), 0.0, 1.0))
+    n = float(games)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * float(np.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n))) / denom
+    return float(np.clip(center - half, 0.0, 1.0)), float(np.clip(center + half, 0.0, 1.0))
+
+
+def evaluate_candidate_holdout(
+    candidate_idx: int,
+    team_ids: list[str],
+    winrate_matrix: np.ndarray,
+    threshold: float = 0.02,
+) -> CandidateEvaluation:
+    """Evaluate a candidate team against the Nash equilibrium of the REMAINING pool (non-circular).
+
+    Fixes the circular evaluation flaw where including the candidate inside the meta pool
+    distorts the very Nash weights against which the candidate's edge is tested.
+    """
+    m = symmetrize_winrate_matrix(winrate_matrix)
+    k = len(team_ids)
+    if k < 3:
+        full_meta = analyze_meta_matrix(team_ids, m)
+        return evaluate_candidate_against_meta(team_ids[candidate_idx], m[candidate_idx], full_meta, threshold=threshold)
+
+    other_idx = [i for i in range(k) if i != candidate_idx]
+    other_ids = [team_ids[i] for i in other_idx]
+    sub_m = m[np.ix_(other_idx, other_idx)]
+    base_meta = analyze_meta_matrix(other_ids, sub_m)
+    cand_wr_vs_base = m[candidate_idx, other_idx]
+    return evaluate_candidate_against_meta(
+        team_ids[candidate_idx],
+        cand_wr_vs_base,
+        base_meta,
+        threshold=threshold,
+    )

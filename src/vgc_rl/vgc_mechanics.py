@@ -16,11 +16,14 @@ Implements official Scarlet/Violet VGC Level-50 rules:
 from __future__ import annotations
 
 import math
-from typing import Optional
+import re
+from functools import lru_cache
+from typing import Iterable, Optional
 
 import numpy as np
 
 from poke_env.battle.double_battle import DoubleBattle
+from poke_env.battle.effect import Effect
 from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
@@ -36,10 +39,164 @@ VGC_BROUGHT_TEAM_SIZE = 4
 CHAMPIONS_MAX_SP_PER_STAT = 32
 CHAMPIONS_MAX_SP_TOTAL = 66
 
+SLICING_MOVES = {
+    "aerialace", "aircutter", "airslash", "aquacutter", "behemothblade",
+    "bitterblade", "ceaselessedge", "crosspoison", "cut", "furycutter",
+    "kowtowcleave", "leafblade", "mightycleave", "nightslash", "populationbomb",
+    "psychocut", "razorshell", "razorleaf", "sacredsword", "secretsword",
+    "slash", "solarblade", "stoneaxe", "tachyoncutter", "xscissor",
+}
+
+
+def _norm_id(value: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
 
 def is_champions_format(battle_format: Optional[str]) -> bool:
     """Return True if battle_format belongs to Pokémon Champions (Omni Ring Mega + SP Stat Points)."""
     return "champions" in str(battle_format or "").lower()
+
+
+def get_format_brought_size(battle: Optional[DoubleBattle]) -> int:
+    """Return brought team size for the battle's format (4 for VGC, 3 for BSS, 6 for 6v6 Doubles OU)."""
+    if battle is None:
+        return VGC_BROUGHT_TEAM_SIZE
+    max_ts = getattr(battle, "max_team_size", None)
+    if isinstance(max_ts, int) and 1 <= max_ts <= 6:
+        return max_ts
+    fmt = str(getattr(battle, "format", "") or "").lower()
+    if "vgc" in fmt or "battlestadiumdoubles" in fmt or "bsd" in fmt:
+        return 4
+    if "bss" in fmt or "battlestadiumsingles" in fmt:
+        return 3
+    if any(tok in fmt for tok in ("doublesou", "doublesubers", "doublesuu", "doublesru", "doublesnu", "6v6")):
+        return 6
+    return VGC_BROUGHT_TEAM_SIZE
+
+
+@lru_cache(maxsize=1)
+def _mega_lookup_tables() -> tuple[frozenset[str], dict[str, str], dict[tuple[str, str], str], dict[str, str]]:
+    """Build O(1) lookup tables for all Mega species and Mega Stones directly from Gen 9 GenData."""
+    pokedex = GenData.from_gen(9).pokedex
+    mega_species: set[str] = set()
+    stone_to_mega: dict[str, str] = {}
+    base_stone_to_mega: dict[tuple[str, str], str] = {}
+    base_to_megas: dict[str, list[str]] = {}
+
+    for sid, entry in pokedex.items():
+        forme = str(entry.get("forme", "") or "")
+        if forme.startswith("Mega"):
+            mega_species.add(sid)
+            base_id = _norm_id(entry.get("baseSpecies", sid))
+            base_to_megas.setdefault(base_id, []).append(sid)
+            req_item = entry.get("requiredItem")
+            if req_item:
+                item_id = _norm_id(req_item)
+                stone_to_mega[item_id] = sid
+                base_stone_to_mega[(base_id, item_id)] = sid
+            for alt_item in entry.get("requiredItems") or []:
+                item_id = _norm_id(alt_item)
+                stone_to_mega[item_id] = sid
+                base_stone_to_mega[(base_id, item_id)] = sid
+
+    base_to_default = {
+        base_id: sorted(mids)[0]
+        for base_id, mids in base_to_megas.items()
+        if len(mids) == 1
+    }
+    return frozenset(mega_species), stone_to_mega, base_stone_to_mega, base_to_default
+
+
+def is_mega_species(species: Optional[str]) -> bool:
+    """Return True if species name/ID corresponds to an already Mega-Evolved form."""
+    if not species:
+        return False
+    raw = str(species).strip().lower()
+    if "-mega" in raw:
+        return True
+    sid = _norm_id(raw)
+    mega_set, _, _, _ = _mega_lookup_tables()
+    return sid in mega_set
+
+
+def is_mega_stone(item: Optional[str]) -> bool:
+    """Return True if item name/ID is a known Mega Stone."""
+    if not item:
+        return False
+    iid = _norm_id(item)
+    _, stone_to_mega, _, _ = _mega_lookup_tables()
+    return iid in stone_to_mega
+
+
+def get_mega_target_species(
+    species: Optional[str],
+    item: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the canonical Gen 9 Mega Evolution species ID for (base_species, mega_stone)."""
+    mega_set, stone_to_mega, base_stone_to_mega, base_to_default = _mega_lookup_tables()
+    sid = _norm_id(species)
+    if sid in mega_set:
+        return sid
+
+    pokedex = GenData.from_gen(9).pokedex
+    base_id = sid
+    if sid in pokedex and pokedex[sid].get("baseSpecies"):
+        base_id = _norm_id(pokedex[sid]["baseSpecies"])
+
+    iid = _norm_id(item)
+    if iid:
+        exact = base_stone_to_mega.get((base_id, iid))
+        if exact:
+            return exact
+        # If item uniquely identifies a Mega Stone, verify its base species matches (or species omitted)
+        by_stone = stone_to_mega.get(iid)
+        if by_stone:
+            st_base = _norm_id(pokedex.get(by_stone, {}).get("baseSpecies", ""))
+            if not base_id or st_base == base_id:
+                return by_stone
+        # Fallback for X/Y/Z suffix when item string is partial
+        if iid[-1:] in ("x", "y", "z"):
+            cand = f"{base_id}mega{iid[-1]}"
+            if cand in mega_set:
+                return cand
+
+    # Only fall back to default single-Mega form when no conflicting item is given
+    if not iid:
+        return base_to_default.get(base_id)
+    if base_id == "rayquaza":
+        return "rayquazamega"
+    return None
+
+
+def get_mega_forme_info(
+    species: Optional[str],
+    item: Optional[str] = None,
+) -> Optional[dict[str, object]]:
+    """Return canonical Mega form metadata (species, base_stats, types, ability) for simulation."""
+    target_id = get_mega_target_species(species, item)
+    if not target_id:
+        return None
+    entry = GenData.from_gen(9).pokedex.get(target_id)
+    if not entry:
+        return None
+    types = [PokemonType.from_name(t) for t in entry.get("types", [])]
+    ab_raw = (entry.get("abilities") or {}).get("0", "")
+    return {
+        "species": target_id,
+        "base_stats": dict(entry.get("baseStats") or {}),
+        "types": types,
+        "ability": _norm_id(ab_raw),
+    }
+
+
+def has_team_mega_evolved(mons: Iterable[Optional[Pokemon]]) -> bool:
+    """Return True if any Pokemon in the provided roster is currently in a Mega-Evolved form."""
+    for mon in mons:
+        if mon is None:
+            continue
+        if is_mega_species(getattr(mon, "species", None)):
+            return True
+    return False
 
 
 def compute_champions_sp_stat(
@@ -180,7 +337,7 @@ def get_merged_opponent_roster(battle: DoubleBattle) -> list[Pokemon]:
 
 
 def get_revealed_opponent_mons(battle: DoubleBattle) -> list[Pokemon]:
-    """Return strictly the opponent Pokemon that have actually entered the battlefield (<= 4 in VGC)."""
+    """Return strictly the opponent Pokemon that have actually entered the battlefield (<= brought team size)."""
     seen: dict[str, Pokemon] = {}
     for mon in getattr(battle, "opponent_team", {}).values():
         if is_opponent_mon_revealed(mon, battle):
@@ -192,7 +349,44 @@ def get_revealed_opponent_mons(battle: DoubleBattle) -> list[Pokemon]:
             key = (getattr(act, "base_species", None) or getattr(act, "species", "")).lower()
             if key and key not in seen:
                 seen[key] = act
-    return list(seen.values())[:VGC_BROUGHT_TEAM_SIZE]
+    return list(seen.values())[: get_format_brought_size(battle)]
+
+
+def _speed_multiplier(mon: Pokemon, battle: DoubleBattle, *, is_own: bool) -> float:
+    """Compute live VGC/Champions speed multiplier (boosts, status, items, Tailwind, weather, terrain, Paradox)."""
+    mult = boost_multiplier((mon.boosts or {}).get("spe", 0))
+    ab = (mon.ability or "").lower()
+    if ab == "quickfeet" and mon.status is not None:
+        mult *= 1.5
+    elif mon.status == Status.PAR:
+        mult *= 0.5
+    item = (mon.item or "").lower()
+    if item == "choicescarf":
+        mult *= 1.5
+    elif item == "ironball":
+        mult *= 0.5
+    sc = battle.side_conditions if is_own else battle.opponent_side_conditions
+    if SideCondition.TAILWIND in sc:
+        mult *= 2.0
+    wkeys = set(battle.weather.keys())
+    fkeys = set(battle.fields.keys())
+    if ab == "chlorophyll" and (Weather.SUNNYDAY in wkeys or Weather.DESOLATELAND in wkeys):
+        mult *= 2.0
+    elif ab == "swiftswim" and (Weather.RAINDANCE in wkeys or Weather.PRIMORDIALSEA in wkeys):
+        mult *= 2.0
+    elif ab == "sandrush" and Weather.SANDSTORM in wkeys:
+        mult *= 2.0
+    elif ab == "slushrush" and (Weather.SNOWSCAPE in wkeys or Weather.HAIL in wkeys):
+        mult *= 2.0
+    elif ab == "surgesurfer" and Field.ELECTRIC_TERRAIN in fkeys:
+        mult *= 2.0
+    elif ab == "unburden" and mon.active and mon.item is None:
+        mult *= 2.0
+
+    effects = getattr(mon, "effects", None) or {}
+    if Effect.PROTOSYNTHESISSPE in effects or Effect.QUARKDRIVESPE in effects:
+        mult *= 1.5
+    return mult
 
 
 def get_speed_ev_bounds(
@@ -203,30 +397,14 @@ def get_speed_ev_bounds(
     observed_low: Optional[float] = None,
     observed_high: Optional[float] = None,
 ) -> tuple[float, float, float]:
-    """Return (min_eff_speed, est_eff_speed, max_eff_speed) under hidden opponent EVs/Natures.
+    """Return (min_eff_speed, est_eff_speed, max_eff_speed) under hidden opponent EVs/SP/Natures.
 
-    Even in VGC Open Team Sheets, EVs/IVs/Natures are hidden. For own Pokemon with known stats,
-    min == est == max. For opponents, spans [0 IV/0 EV/-nature, 31 IV/252 EV/+nature] multiplied
-    by live boosts, Paralysis, Choice Scarf, Tailwind, and weather speed abilities.
+    Even in VGC Open Team Sheets, EVs/SP/IVs/Natures are hidden. For own Pokemon with known stats,
+    min == est == max. For opponents:
+    - Mainline Gen 9 VGC spans [0 IV/0 EV/-nature, 31 IV/252 EV/+nature].
+    - Pokémon Champions spans [31 IV/0 SP/-nature, 31 IV/32 SP/+nature].
     """
-    mult = boost_multiplier((mon.boosts or {}).get("spe", 0))
-    if mon.status == Status.PAR:
-        mult *= 0.5
-    if (mon.item or "").lower() == "choicescarf":
-        mult *= 1.5
-    sc = battle.side_conditions if is_own else battle.opponent_side_conditions
-    if SideCondition.TAILWIND in sc:
-        mult *= 2.0
-    wkeys = set(battle.weather.keys())
-    ab = (mon.ability or "").lower()
-    if ab == "chlorophyll" and (Weather.SUNNYDAY in wkeys or Weather.DESOLATELAND in wkeys):
-        mult *= 2.0
-    elif ab == "swiftswim" and (Weather.RAINDANCE in wkeys or Weather.PRIMORDIALSEA in wkeys):
-        mult *= 2.0
-    elif ab == "sandrush" and Weather.SANDSTORM in wkeys:
-        mult *= 2.0
-    elif ab == "slushrush" and (Weather.SNOWSCAPE in wkeys or Weather.HAIL in wkeys):
-        mult *= 2.0
+    mult = _speed_multiplier(mon, battle, is_own=is_own)
 
     stats = mon.stats or {}
     exact_raw = stats.get("spe")
@@ -235,9 +413,14 @@ def get_speed_ev_bounds(
         return val, val, val
 
     base = int((mon.base_stats or {}).get("spe", 95))
-    raw_min = math.floor((math.floor(((2 * base + 0 + 0) * 50) / 100) + 5) * 0.9)
-    raw_est = estimate_lv50_stat(base, is_hp=False, ev_invest=180)
-    raw_max = math.floor((math.floor(((2 * base + 31 + 63) * 50) / 100) + 5) * 1.1)
+    if is_champions_format(getattr(battle, "format", None)):
+        raw_min = float(compute_champions_sp_stat(base, 0, is_hp=False, nature_mult=0.9))
+        raw_est = float(compute_champions_sp_stat(base, 24, is_hp=False, nature_mult=1.0))
+        raw_max = float(compute_champions_sp_stat(base, CHAMPIONS_MAX_SP_PER_STAT, is_hp=False, nature_mult=1.1))
+    else:
+        raw_min = float(math.floor((math.floor(((2 * base + 0 + 0) * 50) / 100) + 5) * 0.9))
+        raw_est = float(estimate_lv50_stat(base, is_hp=False, ev_invest=180))
+        raw_max = float(math.floor((math.floor(((2 * base + 31 + 63) * 50) / 100) + 5) * 1.1))
 
     if observed_low is not None:
         raw_min = max(raw_min, float(observed_low))
@@ -337,11 +520,27 @@ def estimate_vgc_damage_distribution(
     if sash_active:
         rolls = np.minimum(rolls, 0.99)
 
-    # Guaranteed-crit moves already include 1.5x inside estimate_vgc_damage_fraction
+    # Guaranteed-crit moves already include 1.5x and boost/screen bypass inside estimate_vgc_damage_fraction
     if move.id in GUARANTEED_CRIT_MOVES:
         crit_rolls = rolls
     else:
-        crit_rolls = np.minimum(rolls * 1.5, 0.99 if sash_active else 2.5)
+        # Accurate Gen 9 critical hit: 1.5x damage AND ignores attacker negative Atk/SpA,
+        # defender positive Def/SpD, and Reflect/Light Screen/Aurora Veil!
+        crit_base_mean = estimate_vgc_damage_fraction(
+            attacker,
+            defender,
+            move,
+            battle,
+            type_chart,
+            attacker_tera=attacker_tera,
+            defender_tera=defender_tera,
+            spread_targets_alive=spread_targets_alive,
+            attacker_is_own=attacker_is_own,
+            target_side_active=target_side_active,
+            ignore_crit_penalties=True,
+        )
+        crit_max = (crit_base_mean / 0.925) * 1.5
+        crit_rolls = np.minimum(crit_max * DAMAGE_ROLLS_16, 0.99 if sash_active else 2.5)
 
     def_hp = 1.0 if (not defender.fainted and not is_opponent_mon_revealed(defender, battle) and attacker_is_own) else float(defender.current_hp_fraction)
     if defender.fainted or def_hp <= 0.0:
@@ -498,12 +697,13 @@ def compute_stab_multiplier(
     battle: Optional[DoubleBattle] = None,
     assume_tera: bool = False,
 ) -> float:
-    """Gen 9 STAB calculation including Tera 2.0x Adaptability-like boost and Stellar 2.0x/1.2x."""
+    """Gen 9 STAB calculation including Adaptability, Tera 2.0x boost, and Stellar 2.0x/1.2x."""
     if move_type is None:
         return 1.0
     orig_types = list(attacker.base_types or [])
     if not orig_types:
         orig_types = [t for t in (attacker.type_1, attacker.type_2) if t is not None]
+    is_adaptability = (attacker.ability or "").lower() == "adaptability"
 
     tera_t = get_effective_tera_type(attacker, battle)
     is_tera = attacker.is_terastallized or assume_tera
@@ -511,16 +711,28 @@ def compute_stab_multiplier(
         if tera_t == PokemonType.STELLAR:
             return 2.0 if move_type in orig_types else 1.2
         if move_type == tera_t:
-            return 2.0 if move_type in orig_types else 1.5
+            if move_type in orig_types:
+                return 2.25 if is_adaptability else 2.0
+            return 2.0 if is_adaptability else 1.5
         if move_type in orig_types:
             return 1.5
         return 1.0
 
-    return 1.5 if move_type in orig_types else 1.0
+    if move_type in orig_types:
+        return 2.0 if is_adaptability else 1.5
+    return 1.0
 
 
-def get_effective_stat(mon: Pokemon, stat_key: str, *, apply_boosts: bool = True) -> float:
-    """Return exact Level-50 stat from mon.stats when available, otherwise VGC Level-50 estimate."""
+def get_effective_stat(
+    mon: Pokemon,
+    stat_key: str,
+    *,
+    apply_boosts: bool = True,
+    battle_format: Optional[str] = None,
+    boost_clamp_min: int = -6,
+    boost_clamp_max: int = 6,
+) -> float:
+    """Return exact Level-50 stat from mon.stats when available, otherwise VGC/Champions Level-50 estimate."""
     stats = mon.stats or {}
     raw = stats.get(stat_key)
     if raw is not None and raw > 0:
@@ -528,38 +740,30 @@ def get_effective_stat(mon: Pokemon, stat_key: str, *, apply_boosts: bool = True
     elif stat_key == "hp" and mon.max_hp and mon.max_hp > 0:
         val = float(mon.max_hp)
     else:
-        base = (mon.base_stats or {}).get(stat_key, 95)
-        ev = 180 if stat_key in {"atk", "spa", "spe"} else 120
-        val = estimate_lv50_stat(base, is_hp=(stat_key == "hp"), ev_invest=ev)
+        base = int((mon.base_stats or {}).get(stat_key, 95))
+        if is_champions_format(battle_format):
+            sp = 24 if stat_key in {"atk", "spa", "spe"} else 16
+            val = float(compute_champions_sp_stat(base, sp, is_hp=(stat_key == "hp"), nature_mult=1.0))
+        else:
+            ev = 180 if stat_key in {"atk", "spa", "spe"} else 120
+            val = estimate_lv50_stat(base, is_hp=(stat_key == "hp"), ev_invest=ev)
 
     if apply_boosts and stat_key != "hp":
-        val *= boost_multiplier((mon.boosts or {}).get(stat_key, 0))
+        stage = int((mon.boosts or {}).get(stat_key, 0))
+        stage = max(boost_clamp_min, min(boost_clamp_max, stage))
+        val *= boost_multiplier(stage)
     return val
 
 
 def get_effective_speed(mon: Pokemon, battle: DoubleBattle, *, is_own: bool) -> float:
-    """Compute effective Gen 9 VGC Speed including boosts, Paralysis, Choice Scarf, and Tailwind."""
-    spe = get_effective_stat(mon, "spe", apply_boosts=True)
-    if mon.status == Status.PAR:
-        spe *= 0.5
-    item = (mon.item or "").lower()
-    if item == "choicescarf":
-        spe *= 1.5
-    sc = battle.side_conditions if is_own else battle.opponent_side_conditions
-    if SideCondition.TAILWIND in sc:
-        spe *= 2.0
-    # Weather speed doubling abilities
-    wkeys = set(battle.weather.keys())
-    ab = (mon.ability or "").lower()
-    if ab == "chlorophyll" and (Weather.SUNNYDAY in wkeys or Weather.DESOLATELAND in wkeys):
-        spe *= 2.0
-    elif ab == "swiftswim" and (Weather.RAINDANCE in wkeys or Weather.PRIMORDIALSEA in wkeys):
-        spe *= 2.0
-    elif ab == "sandrush" and Weather.SANDSTORM in wkeys:
-        spe *= 2.0
-    elif ab == "slushrush" and (Weather.SNOWSCAPE in wkeys or Weather.HAIL in wkeys):
-        spe *= 2.0
-    return spe
+    """Compute effective Gen 9 VGC / Champions Speed including boosts, status, items, Tailwind, weather, terrain."""
+    spe = get_effective_stat(
+        mon,
+        "spe",
+        apply_boosts=False,
+        battle_format=getattr(battle, "format", None),
+    )
+    return spe * _speed_multiplier(mon, battle, is_own=is_own)
 
 
 def get_move_effective_priority(move: Move, user: Pokemon, battle: DoubleBattle) -> int:
@@ -572,11 +776,17 @@ def get_move_effective_priority(move: Move, user: Pokemon, battle: DoubleBattle)
         prio += 1
     if ab == "galewings" and move.type == PokemonType.FLYING and user.current_hp_fraction >= 0.999:
         prio += 1
+    if ab == "triage" and move.id in {"drainingkiss", "gigadrain", "drainpunch", "hornleech", "leechlife", "oblivionwing", "paraboliccharge", "synthesis", "recover", "roost", "moonlight", "morningsun", "floralhealing", "strengthsap"}:
+        prio += 3
     return prio
 
 
-def is_mon_grounded(mon: Pokemon) -> bool:
-    t1, t2 = get_defensive_types(mon)
+def is_mon_grounded(mon: Pokemon, battle: Optional[DoubleBattle] = None) -> bool:
+    if battle is not None and Field.GRAVITY in battle.fields:
+        return True
+    if (mon.item or "").lower() == "ironball":
+        return True
+    t1, t2 = get_defensive_types(mon, battle=battle)
     if PokemonType.FLYING in (t1, t2):
         return False
     if (mon.ability or "").lower() in {"levitate", "eelevate"}:
@@ -607,7 +817,7 @@ def is_priority_blocked(
             return True
 
     # Psychic Terrain blocks opposing priority targeting grounded mons
-    if Field.PSYCHIC_TERRAIN in battle.fields and is_mon_grounded(target):
+    if Field.PSYCHIC_TERRAIN in battle.fields and is_mon_grounded(target, battle):
         return True
 
     # Armor Tail / Queenly Majesty / Dazzling on either active partner on target's side blocks priority
@@ -634,7 +844,7 @@ def is_spore_blocked(
         return True
     if (target.ability or "").lower() in {"overcoat", "insomnia", "vitalspirit", "sweetveil", "purifyingsalt", "goodasgold"}:
         return True
-    if is_mon_grounded(target) and (
+    if is_mon_grounded(target, battle) and (
         Field.ELECTRIC_TERRAIN in battle.fields or Field.MISTY_TERRAIN in battle.fields
     ):
         return True
@@ -674,8 +884,9 @@ def estimate_vgc_damage_fraction(
     spread_targets_alive: int = 1,
     attacker_is_own: bool = True,
     target_side_active: Optional[list[Optional[Pokemon]]] = None,
+    ignore_crit_penalties: bool = False,
 ) -> float:
-    """Gen 9 Level-50 VGC damage fraction estimate incorporating official combat modifiers."""
+    """Gen 9 Level-50 VGC / Champions damage fraction estimate incorporating official combat modifiers."""
     if move.category == MoveCategory.STATUS:
         return 0.0
 
@@ -730,19 +941,35 @@ def estimate_vgc_damage_fraction(
     if bp <= 0.0:
         return 0.0
 
+    if att_ab == "technician" and bp <= 60.0 and mid not in {"surgingstrikes", "wickedblow"}:
+        bp *= 1.5
+    if att_ab == "sharpness" and mid in SLICING_MOVES:
+        bp *= 1.5
+    if att_ab == "sheerforce" and (
+        mid in FLINCH_SECONDARY_PROBS
+        or mid in STATUS_SECONDARY_PROBS
+        or bool(getattr(move, "secondary", None))
+    ):
+        bp *= 1.3
+
+    is_crit_like = bool(ignore_crit_penalties or mid in GUARANTEED_CRIT_MOVES)
+    atk_min_stage = 0 if is_crit_like else -6
+    def_max_stage = 0 if is_crit_like else 6
+    bfmt = getattr(battle, "format", None)
+
     # Special attack-stat overrides (Foul Play uses defender's Atk; Body Press uses attacker's Def)
     if mid == "foulplay":
-        atk = get_effective_stat(defender, "atk", apply_boosts=True)
-        dfn = get_effective_stat(defender, "def", apply_boosts=True)
+        atk = get_effective_stat(defender, "atk", apply_boosts=True, battle_format=bfmt, boost_clamp_min=atk_min_stage)
+        dfn = get_effective_stat(defender, "def", apply_boosts=True, battle_format=bfmt, boost_clamp_max=def_max_stage)
     elif mid == "bodypress":
-        atk = get_effective_stat(attacker, "def", apply_boosts=True)
-        dfn = get_effective_stat(defender, "def", apply_boosts=True)
+        atk = get_effective_stat(attacker, "def", apply_boosts=True, battle_format=bfmt, boost_clamp_min=atk_min_stage)
+        dfn = get_effective_stat(defender, "def", apply_boosts=True, battle_format=bfmt, boost_clamp_max=def_max_stage)
     elif move.category == MoveCategory.PHYSICAL:
-        atk = get_effective_stat(attacker, "atk", apply_boosts=True)
-        dfn = get_effective_stat(defender, "def", apply_boosts=True)
+        atk = get_effective_stat(attacker, "atk", apply_boosts=True, battle_format=bfmt, boost_clamp_min=atk_min_stage)
+        dfn = get_effective_stat(defender, "def", apply_boosts=True, battle_format=bfmt, boost_clamp_max=def_max_stage)
     else:
-        atk = get_effective_stat(attacker, "spa", apply_boosts=True)
-        dfn = get_effective_stat(defender, "spd", apply_boosts=True)
+        atk = get_effective_stat(attacker, "spa", apply_boosts=True, battle_format=bfmt, boost_clamp_min=atk_min_stage)
+        dfn = get_effective_stat(defender, "spd", apply_boosts=True, battle_format=bfmt, boost_clamp_max=def_max_stage)
 
     # Ruin quartet aura modifiers (apply to everyone except holder of that Ruin ability)
     ruins = _active_ruin_abilities(battle)
@@ -755,9 +982,11 @@ def estimate_vgc_damage_fraction(
     if "vesselofruin" in ruins and move.category == MoveCategory.SPECIAL and att_ab != "vesselofruin":
         atk *= 0.75
 
-    # Signature Gen 9 + Pokémon Champions offensive abilities
+    # Signature Gen 9 + Pokémon Champions offensive/defensive abilities & weather stat boosts
     wkeys = set(battle.weather.keys())
     fkeys = set(battle.fields.keys())
+    att_effects = getattr(attacker, "effects", None) or {}
+    def_effects = getattr(defender, "effects", None) or {}
     if att_ab == "hadronengine" and move.category == MoveCategory.SPECIAL and Field.ELECTRIC_TERRAIN in fkeys:
         atk *= 1.333
     if att_ab == "orichalcumpulse" and move.category == MoveCategory.PHYSICAL and (Weather.SUNNYDAY in wkeys or Weather.DESOLATELAND in wkeys):
@@ -766,6 +995,26 @@ def estimate_vgc_damage_fraction(
         atk *= 1.5
     if att_ab in {"hugepower", "purepower"} and move.category == MoveCategory.PHYSICAL:
         atk *= 2.0
+    if att_ab == "guts" and move.category == MoveCategory.PHYSICAL and attacker.status is not None:
+        atk *= 1.5
+
+    if move.category == MoveCategory.PHYSICAL:
+        if Effect.PROTOSYNTHESISATK in att_effects or Effect.QUARKDRIVEATK in att_effects:
+            atk *= 1.3
+        if Effect.PROTOSYNTHESISDEF in def_effects or Effect.QUARKDRIVEDEF in def_effects:
+            dfn *= 1.3
+    else:
+        if Effect.PROTOSYNTHESISSPA in att_effects or Effect.QUARKDRIVESPA in att_effects:
+            atk *= 1.3
+        if Effect.PROTOSYNTHESISSPD in def_effects or Effect.QUARKDRIVESPD in def_effects:
+            dfn *= 1.3
+
+    # Sandstorm Rock SpD 1.5x & Snow Ice Def 1.5x
+    def_t1, def_t2 = get_defensive_types(defender, battle=battle, assume_tera=defender_tera)
+    if move.category == MoveCategory.SPECIAL and Weather.SANDSTORM in wkeys and PokemonType.ROCK in (def_t1, def_t2):
+        dfn *= 1.5
+    if move.category == MoveCategory.PHYSICAL and Weather.SNOWSCAPE in wkeys and PokemonType.ICE in (def_t1, def_t2):
+        dfn *= 1.5
 
     # Items affecting Attack / Defense / Damage
     att_item = (attacker.item or "").lower()
@@ -777,7 +1026,7 @@ def estimate_vgc_damage_fraction(
     if def_item == "assaultvest" and move.category == MoveCategory.SPECIAL:
         dfn *= 1.5
 
-    def_max_hp = get_effective_stat(defender, "hp", apply_boosts=False)
+    def_max_hp = get_effective_stat(defender, "hp", apply_boosts=False, battle_format=bfmt)
 
     # Official Level-50 damage formula (average 0.925 roll)
     raw_dmg = (((22.0 * bp * (atk / max(dfn, 1.0))) / 50.0) + 2.0) * 0.925
@@ -803,16 +1052,16 @@ def estimate_vgc_damage_fraction(
         elif sun_effective:
             weather_mult = 0.5
 
-    # Terrain modifiers (for grounded attackers)
+    # Terrain modifiers (for grounded attackers/defenders)
     terrain_mult = 1.0
-    if is_mon_grounded(attacker):
+    if is_mon_grounded(attacker, battle):
         if eff_move_type == PokemonType.ELECTRIC and Field.ELECTRIC_TERRAIN in fkeys:
             terrain_mult = 1.3
         elif eff_move_type == PokemonType.GRASS and Field.GRASSY_TERRAIN in fkeys:
             terrain_mult = 1.3
         elif eff_move_type == PokemonType.PSYCHIC and Field.PSYCHIC_TERRAIN in fkeys:
             terrain_mult = 1.3
-    if is_mon_grounded(defender) and eff_move_type == PokemonType.DRAGON and Field.MISTY_TERRAIN in fkeys:
+    if is_mon_grounded(defender, battle) and eff_move_type == PokemonType.DRAGON and Field.MISTY_TERRAIN in fkeys:
         terrain_mult *= 0.5
 
     # Burn physical halving (ignores Facade / Guts)
@@ -823,9 +1072,9 @@ def estimate_vgc_damage_fraction(
         and att_ab != "guts"
     ) else 1.0
 
-    # Screens (2v2 doubles screen multiplier is ~2/3 = 0.667, ignored by crits like Surging Strikes)
+    # Screens (2v2 doubles screen multiplier is ~2/3 = 0.667, ignored by crits)
     screen_mult = 1.0
-    if mid not in {"surgingstrikes", "wickedblow", "flowertrick"}:
+    if not is_crit_like:
         def_sc = battle.opponent_side_conditions if attacker_is_own else battle.side_conditions
         if move.category == MoveCategory.PHYSICAL and (
             SideCondition.REFLECT in def_sc or SideCondition.AURORA_VEIL in def_sc

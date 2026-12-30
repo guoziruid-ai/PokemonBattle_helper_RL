@@ -42,7 +42,7 @@ from vgc_rl.analysis.schema import (
     OpponentResponseCandidate,
     OutcomeBranch,
 )
-from vgc_rl.env.action_space import is_switch_action, is_tera_action
+from vgc_rl.env.action_space import is_mega_action, is_switch_action, is_tera_action
 from vgc_rl.i18n import tr_move, tr_species
 from vgc_rl.vgc_mechanics import (
     DAMAGE_ROLLS_16,
@@ -53,13 +53,22 @@ from vgc_rl.vgc_mechanics import (
     REDIRECTION_MOVES,
     SPEED_CONTROL_MOVES,
     SPREAD_TARGETS,
+    compute_champions_sp_stat,
     compute_type_multiplier,
+    estimate_lv50_stat,
     estimate_vgc_damage_fraction,
+    get_format_brought_size,
+    get_mega_forme_info,
     get_merged_opponent_roster,
     get_move_crit_prob,
     get_move_effective_priority,
     get_protect_success_prob,
+    get_revealed_opponent_mons,
     get_speed_ev_bounds,
+    has_team_mega_evolved,
+    is_champions_format,
+    is_mega_species,
+    is_mega_stone,
     is_protect_bypassed,
     is_spore_blocked,
     normalize_accuracy,
@@ -92,6 +101,7 @@ class _SlotOrderPlan:
     target_slot: Optional[int] = None  # 0/1 on target side, or -1 for spread
     target_is_ally: bool = False
     tera: bool = False
+    mega: bool = False
     switch_mon: Optional[Pokemon] = None
     label: str = "Pass"
     label_zh: str = "跳过"
@@ -181,6 +191,7 @@ class VGCOutcomeProjector:
         move_idx = (action - 7) % 20 // 5
         target_code = (action - 7) % 5 - 2
         tera = is_tera_action(action)
+        mega = is_mega_action(action)
         avail_ids = [m.id for m in battle.available_moves[pos]]
         known_moves = list(active.moves.values())[:4]
         known_ids = [m.id for m in known_moves]
@@ -203,13 +214,14 @@ class VGCOutcomeProjector:
         elif mv.target in SPREAD_TARGETS:
             tgt_slot = -1
 
-        suffix = "[太晶]" if tera else ""
+        suffix = "[太晶]" if tera else ("[超级进化]" if mega else "")
         return _SlotOrderPlan(
             kind="move",
             move=mv,
             target_slot=tgt_slot,
             target_is_ally=tgt_ally,
             tera=tera,
+            mega=mega,
             label=f"{mv.id}{suffix}",
         )
 
@@ -326,6 +338,65 @@ class VGCOutcomeProjector:
                             )
                         )
 
+        # Consider defensive switch / Intimidate pivot candidates from opponent's alive bench
+        opp_active_bases = {
+            (m.base_species or m.species).lower()
+            for m in battle.opponent_active_pokemon
+            if m is not None
+        }
+        opp_bench_cands: list[Pokemon] = []
+        for m in get_revealed_opponent_mons(battle) + get_merged_opponent_roster(battle):
+            k = (m.base_species or m.species).lower()
+            if not m.fainted and k not in opp_active_bases and all((x.base_species or x.species).lower() != k for x in opp_bench_cands):
+                opp_bench_cands.append(m)
+        if opp_bench_cands:
+            best_sw = max(
+                opp_bench_cands,
+                key=lambda bm: (1.0 if (bm.ability or "").lower() == "intimidate" else 0.0) + float(bm.current_hp_fraction or 1.0),
+            )
+            sw_zh = tr_species(best_sw.species, "zh")
+            sw_en = tr_species(best_sw.species, "en")
+            sw_score = 0.65 if (opp.current_hp_fraction < 0.45 or (best_sw.ability or "").lower() == "intimidate") else 0.35
+            plans.append(
+                (
+                    sw_score,
+                    _SlotOrderPlan(
+                        kind="switch",
+                        switch_mon=best_sw,
+                        label=f"{sp_zh}:换入{sw_zh}",
+                        label_zh=f"{sp_zh}:换入{sw_zh}",
+                        label_en=f"{sp_en}:Switch->{sw_en}",
+                    ),
+                )
+            )
+
+        # If Champions format and opponent has not yet used Mega, annotate top attack with Mega option
+        opp_can_mega = (
+            is_champions_format(getattr(battle, "format", None))
+            and not bool(getattr(battle, "opponent_used_mega_evolve", False))
+            and not has_team_mega_evolved(battle.opponent_team.values())
+            and not is_mega_species(opp.species)
+            and is_mega_stone(opp.item)
+        )
+        if opp_can_mega and plans:
+            top_sc, top_pl = max(plans, key=lambda x: x[0])
+            if top_pl.kind == "move" and top_pl.move is not None:
+                plans.append(
+                    (
+                        top_sc + 0.35,
+                        _SlotOrderPlan(
+                            kind="move",
+                            move=top_pl.move,
+                            target_slot=top_pl.target_slot,
+                            target_is_ally=top_pl.target_is_ally,
+                            mega=True,
+                            label=f"{top_pl.label}[超级进化]",
+                            label_zh=f"{top_pl.label_zh}[超级进化]",
+                            label_en=f"{top_pl.label_en}[Mega]",
+                        ),
+                    )
+                )
+
         plans.sort(key=lambda x: x[0], reverse=True)
         return plans[:4]
 
@@ -338,6 +409,11 @@ class VGCOutcomeProjector:
         joint: list[_OppJointPlan] = []
         for s0, pl0 in p0:
             for s1, pl1 in p1:
+                if pl0.mega and pl1.mega:
+                    continue
+                if pl0.kind == "switch" and pl1.kind == "switch" and pl0.switch_mon is not None and pl1.switch_mon is not None:
+                    if (pl0.switch_mon.base_species or pl0.switch_mon.species).lower() == (pl1.switch_mon.base_species or pl1.switch_mon.species).lower():
+                        continue
                 sc = s0 + s1
                 if (
                     pl0.move is not None
@@ -386,6 +462,40 @@ class VGCOutcomeProjector:
         probs /= np.sum(probs)
         return [(float(pr), plan) for pr, plan in zip(probs, top)]
 
+    def _mega_virtual_mon(self, mon: Optional[Pokemon], battle: DoubleBattle, *, do_mega: bool) -> Optional[Pokemon]:
+        """Return a lightweight Mega-Evolved Pokemon copy for accurate 1-ply damage/speed projection."""
+        if mon is None or not do_mega or is_mega_species(mon.species):
+            return mon
+        m_info = get_mega_forme_info(mon.species, mon.item)
+        if m_info is None:
+            return mon
+        virt = Pokemon(gen=self.gen, species=str(m_info["species"]))
+        virt._current_hp = mon._current_hp
+        virt._max_hp = mon._max_hp
+        virt._status = mon._status
+        virt._boosts = dict(mon.boosts or {})
+        virt._item = mon.item
+        virt._active_turns = getattr(mon, "_active_turns", 2)
+        virt._protect_counter = getattr(mon, "_protect_counter", 0)
+        virt._effects = dict(getattr(mon, "effects", None) or {})
+        if m_info.get("ability"):
+            virt._ability = str(m_info["ability"])
+        # Recompute Lv.50 stats from Mega base stats preserving HP
+        is_champ = is_champions_format(getattr(battle, "format", None))
+        b_stats = dict(m_info.get("base_stats") or {})
+        if mon.stats:
+            new_stats = dict(mon.stats)
+            for sk in ("atk", "def", "spa", "spd", "spe"):
+                if sk in b_stats:
+                    if is_champ:
+                        sp = 24 if sk in {"atk", "spa", "spe"} else 16
+                        new_stats[sk] = int(compute_champions_sp_stat(int(b_stats[sk]), sp, is_hp=False))
+                    else:
+                        ev = 180 if sk in {"atk", "spa", "spe"} else 120
+                        new_stats[sk] = int(estimate_lv50_stat(int(b_stats[sk]), is_hp=False, ev_invest=ev))
+            virt._stats = new_stats
+        return virt
+
     def _simulate_battle_pair(
         self,
         battle: DoubleBattle,
@@ -395,31 +505,41 @@ class VGCOutcomeProjector:
         opp_prob: float,
     ) -> OutcomeBranch:
         """Run fast Monte Carlo stochastic rollouts over official Gen 9 VGC RNG & Speed-EV bounds."""
+        my_eff_mons = [
+            self._mega_virtual_mon(battle.active_pokemon[i], battle, do_mega=my_plans[i].mega)
+            for i in range(2)
+        ]
+        opp_plans_pair = (opp_plan.slot0, opp_plan.slot1)
+        opp_eff_mons = [
+            self._mega_virtual_mon(battle.opponent_active_pokemon[i], battle, do_mega=opp_plans_pair[i].mega)
+            for i in range(2)
+        ]
+
         my_hp_base = [
             float(m.current_hp_fraction) if (m is not None and not m.fainted) else 0.0
-            for m in battle.active_pokemon
+            for m in my_eff_mons
         ]
         opp_hp_base = [
             float(m.current_hp_fraction) if (m is not None and not m.fainted) else 0.0
-            for m in battle.opponent_active_pokemon
+            for m in opp_eff_mons
         ]
         tr_active = Field.TRICK_ROOM in battle.fields
 
         # Precompute speed bounds & mean damage lookup table once before the Monte Carlo loop
         my_spe_bounds = [
             get_speed_ev_bounds(m, battle, is_own=True) if (m is not None and not m.fainted) else (0.0, 0.0, 0.0)
-            for m in battle.active_pokemon
+            for m in my_eff_mons
         ]
         opp_spe_bounds = [
             get_speed_ev_bounds(m, battle, is_own=False) if (m is not None and not m.fainted) else (0.0, 0.0, 0.0)
-            for m in battle.opponent_active_pokemon
+            for m in opp_eff_mons
         ]
 
         # Precompute nominal mean damage (at 0.925 roll) for every (side, actor_idx, target_idx, alive_cnt)
         dmg_cache: dict[tuple[str, int, int, int], float] = {}
         for side, plans_pair, atk_mons, def_mons, is_own in (
-            ("my", my_plans, battle.active_pokemon, battle.opponent_active_pokemon, True),
-            ("opp", (opp_plan.slot0, opp_plan.slot1), battle.opponent_active_pokemon, battle.active_pokemon, False),
+            ("my", my_plans, my_eff_mons, opp_eff_mons, True),
+            ("opp", opp_plans_pair, opp_eff_mons, my_eff_mons, False),
         ):
             for idx, pl in enumerate(plans_pair):
                 if pl.kind != "move" or pl.move is None or pl.move.category == MoveCategory.STATUS:
@@ -852,31 +972,63 @@ class VGCOutcomeProjector:
 
         return opp_resp_list
 
+    def _resolve_bench_index(
+        self, battle: DoubleBattle, target_mon: Pokemon, *, is_own: bool
+    ) -> int:
+        """Resolve exact index inside build_sim_state_from_battle's bench list (fixes hardcoded 0 bug)."""
+        brought_size = get_format_brought_size(battle)
+        target_key = (target_mon.base_species or target_mon.species).lower()
+        if is_own:
+            active_bases = {(m.base_species or m.species).lower() for m in battle.active_pokemon if m is not None}
+            own_brought = [m for m in battle.team.values() if m.selected_in_teampreview]
+            if len(own_brought) < brought_size:
+                own_brought = list(battle.team.values())[:brought_size]
+            bench_keys = [
+                (m.base_species or m.species).lower()
+                for m in own_brought[:brought_size]
+                if not m.fainted and (m.base_species or m.species).lower() not in active_bases
+            ]
+        else:
+            active_bases = {(m.base_species or m.species).lower() for m in battle.opponent_active_pokemon if m is not None}
+            bench_keys = []
+            seen: set[str] = set(active_bases)
+            for m in get_revealed_opponent_mons(battle) + get_merged_opponent_roster(battle):
+                k = (m.base_species or m.species).lower()
+                if not m.fainted and k not in seen:
+                    bench_keys.append(k)
+                    seen.add(k)
+        for i, k in enumerate(bench_keys):
+            if k == target_key:
+                return i
+        return 0
+
     def _plan_to_sim_action(
         self, battle: DoubleBattle, pl: _SlotOrderPlan, *, is_own: bool
     ) -> _SimSlotAction:
         if pl.kind == "switch" and pl.switch_mon is not None:
             sp_zh = tr_species(pl.switch_mon.species, "zh")
             sp_en = tr_species(pl.switch_mon.species, "en")
+            bench_idx = self._resolve_bench_index(battle, pl.switch_mon, is_own=is_own)
             return _SimSlotAction(
                 kind="switch",
-                switch_bench_idx=0,
+                switch_bench_idx=bench_idx,
                 label_zh=f"换入{sp_zh}",
                 label_en=f"Switch {sp_en}",
             )
         if pl.kind == "move" and pl.move is not None:
             mv_zh = tr_move(pl.move.id, "zh")
             mv_en = tr_move(pl.move.id, "en")
-            tera_zh = "[太晶]" if pl.tera else ""
-            tera_en = "[Tera]" if pl.tera else ""
+            g_zh = "[太晶]" if pl.tera else ("[超级进化]" if pl.mega else "")
+            g_en = "[Tera]" if pl.tera else ("[Mega]" if pl.mega else "")
             return _SimSlotAction(
                 kind="move",
                 move=pl.move,
                 target_slot=pl.target_slot,
                 target_is_ally=pl.target_is_ally,
                 tera=pl.tera,
-                label_zh=f"{mv_zh}{tera_zh}",
-                label_en=f"{mv_en}{tera_en}",
+                mega=pl.mega,
+                label_zh=f"{mv_zh}{g_zh}",
+                label_en=f"{mv_en}{g_en}",
             )
         return _SimSlotAction(kind="pass", label_zh="跳过", label_en="Pass")
 
@@ -1033,8 +1185,9 @@ class VGCOutcomeProjector:
                 ores.dominated_by = elim_c_map.get(c_i)
 
         chosen = next((c for c in candidates if c.is_chosen), candidates[0])
-        best_ev_cand = max(candidates, key=lambda c: c.adaptive_risk_score if not battle.teampreview else c.expected_outcome_score)
-        regret = max(0.0, best_ev_cand.expected_outcome_score - chosen.expected_outcome_score)
+        score_fn = (lambda c: c.expected_outcome_score) if battle.teampreview else (lambda c: c.adaptive_risk_score)
+        best_ev_cand = max(candidates, key=score_fn)
+        regret = max(0.0, score_fn(best_ev_cand) - score_fn(chosen))
         spread = chosen.best_case_score - chosen.worst_case_score
         agreement = heuristic_best_action is not None and chosen.action == heuristic_best_action
 

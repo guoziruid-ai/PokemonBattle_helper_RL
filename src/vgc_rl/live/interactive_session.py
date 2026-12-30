@@ -51,6 +51,7 @@ from vgc_rl.vgc_mechanics import (
     REDIRECTION_MOVES,
     SPEED_CONTROL_MOVES,
     VGC_BROUGHT_TEAM_SIZE,
+    get_format_brought_size,
     get_merged_opponent_roster,
     get_revealed_opponent_mons,
 )
@@ -73,6 +74,9 @@ def _split_board_events(before: BoardSnapshot, after: BoardSnapshot) -> dict[str
             continue
         nm_zh = am.species_zh or am.species
         nm_en = am.species
+        if not bm.is_mega and am.is_mega:
+            my_zh.append(f"{nm_zh} 触发超级进化")
+            my_en.append(f"{nm_en} Mega Evolved")
         if not bm.is_terastallized and am.is_terastallized:
             my_zh.append(f"{nm_zh} 触发太晶化 ({am.tera_type_zh or am.tera_type or '太晶'})")
             my_en.append(f"{nm_en} Terastallized ({am.tera_type or 'Tera'})")
@@ -95,6 +99,9 @@ def _split_board_events(before: BoardSnapshot, after: BoardSnapshot) -> dict[str
         if not bm.revealed and am.revealed:
             opp_zh.append(f"派出 {nm_zh} ({int(am.hp_fraction*100)}% HP)")
             opp_en.append(f"Sent out {nm_en} ({int(am.hp_fraction*100)}% HP)")
+        if not bm.is_mega and am.is_mega:
+            opp_zh.append(f"{nm_zh} 触发超级进化")
+            opp_en.append(f"{nm_en} Mega Evolved")
         if not bm.is_terastallized and am.is_terastallized:
             opp_zh.append(f"{nm_zh} 触发太晶化 ({am.tera_type_zh or am.tera_type or '太晶'})")
             opp_en.append(f"{nm_en} Terastallized ({am.tera_type or 'Tera'})")
@@ -273,17 +280,18 @@ class InteractiveBattleSession:
     def _track_p2_appearances(self, battle1: DoubleBattle) -> None:
         if battle1.teampreview:
             return
+        brought_size = get_format_brought_size(battle1)
         for act in battle1.opponent_active_pokemon:
             if act is None:
                 continue
             k = (act.base_species or act.species).lower()
-            if k and k not in self._p2_seen_order and len(self._p2_seen_order) < VGC_BROUGHT_TEAM_SIZE:
+            if k and k not in self._p2_seen_order and len(self._p2_seen_order) < brought_size:
                 self._p2_seen_order.append(k)
             if battle1.turn == 1 and k and k not in self._p2_leads_order and len(self._p2_leads_order) < 2:
                 self._p2_leads_order.append(k)
         for m in get_revealed_opponent_mons(battle1):
             k = (m.base_species or m.species).lower()
-            if k and k not in self._p2_seen_order and len(self._p2_seen_order) < VGC_BROUGHT_TEAM_SIZE:
+            if k and k not in self._p2_seen_order and len(self._p2_seen_order) < brought_size:
                 self._p2_seen_order.append(k)
 
     def _analyze_p1(self, battle1: DoubleBattle) -> dict[str, Any]:
@@ -392,10 +400,17 @@ class InteractiveBattleSession:
         ev_zh, ev_en = _diff_board_events(prev.board_before, snap_after)
         split_ev = _split_board_events(prev.board_before, snap_after)
         engine_rng = self.bridge.pop_rng_events()
+        raw_replay = list(getattr(battle1, "_replay_data", []) or [])
+        turn_slice = raw_replay[max(0, self._replay_cursor) :]
+        # Automatically tighten hidden opponent Speed EV/SP belief bounds from observed turn move order
+        try:
+            self.advisor.encoder.belief_tracker.observe_turn_protocol(battle1, turn_slice)
+        except Exception:
+            pass
         proto_trace = extract_turn_execution_and_rng(
             battle1, self._replay_cursor, engine_rng_events=engine_rng
         )
-        self._replay_cursor = len(getattr(battle1, "_replay_data", []) or [])
+        self._replay_cursor = len(raw_replay)
 
         # Split own action into Slot 0 / Slot 1 cleanly
         act_zh_full = prev.chosen_description_zh or prev.chosen_description
@@ -483,10 +498,10 @@ class InteractiveBattleSession:
 
     def _advance_until_p1_or_done(self) -> dict[str, Any]:
         guard = 0
-        while guard < 12:
+        while guard < 64:
             guard += 1
             b1 = self.bridge.battle1
-            if b1.finished:
+            if b1.finished or self.bridge._ended:
                 self._close_last_record(b1)
                 self._current_analysis = self._analyze_p1(b1)
                 return self.get_state()
@@ -497,10 +512,13 @@ class InteractiveBattleSession:
                 return self.get_state()
 
             b2 = self.bridge.battle2
-            p2_act = self._choose_p2_action(b2) if self.bridge.is_p2_to_move() else None
+            if not self.bridge.is_p2_to_move():
+                break
+            p2_act = self._choose_p2_action(b2)
             self.bridge.step(None, p2_act)
 
         b1 = self.bridge.battle1
+        self._close_last_record(b1)
         self._current_analysis = self._analyze_p1(b1)
         return self.get_state()
 
@@ -724,7 +742,10 @@ class InteractiveBattleSession:
             },
             "analysis": cur,
             "win_curve": win_curve,
-            "turn_feed": self.turn_feed[-60:],
+            # Return the COMPLETE turn audit stream without 10-turn or 60-step truncation
+            "turn_feed": list(self.turn_feed),
+            "turn_feed_total_steps": len(self.turn_feed),
+            "turn_feed_max_turn": max((int(f.get("turn", 0)) for f in self.turn_feed), default=0),
             "decisions_recorded": len(self.records),
         }
 

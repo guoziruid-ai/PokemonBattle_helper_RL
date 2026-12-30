@@ -26,10 +26,13 @@ from vgc_rl.vgc_mechanics import (
     compute_type_multiplier,
     get_defensive_types,
     get_effective_tera_type,
+    get_format_brought_size,
     get_move_crit_prob,
     get_protect_success_prob,
     get_revealed_opponent_mons,
     get_speed_ev_bounds,
+    has_team_mega_evolved,
+    is_champions_format,
     is_opponent_mon_revealed,
     normalize_accuracy,
 )
@@ -174,10 +177,21 @@ class VGCStateEncoder:
         g[4] = 1.0 if battle.force_switch[1] else 0.0
         g[5] = 1.0 if battle.trapped[0] else 0.0
         g[6] = 1.0 if battle.trapped[1] else 0.0
-        g[7] = 1.0 if battle.can_tera[0] else 0.0
-        g[8] = 1.0 if battle.can_tera[1] else 0.0
-        g[9] = 1.0 if battle.used_tera else 0.0
-        g[10] = 1.0 if battle.opponent_used_tera else 0.0
+        is_champ = is_champions_format(getattr(battle, "format", None))
+        brought_size = get_format_brought_size(battle)
+        my_used_mega = bool(getattr(battle, "used_mega_evolve", False)) or has_team_mega_evolved(battle.team.values())
+        opp_used_mega = bool(getattr(battle, "opponent_used_mega_evolve", False)) or has_team_mega_evolved(battle.opponent_team.values())
+        if is_champ:
+            can_m = getattr(battle, "can_mega_evolve", [False, False]) or [False, False]
+            g[7] = 1.0 if (len(can_m) > 0 and can_m[0] and not my_used_mega) else 0.0
+            g[8] = 1.0 if (len(can_m) > 1 and can_m[1] and not my_used_mega) else 0.0
+            g[9] = 1.0 if my_used_mega else 0.0
+            g[10] = 1.0 if opp_used_mega else 0.0
+        else:
+            g[7] = 1.0 if battle.can_tera[0] else 0.0
+            g[8] = 1.0 if battle.can_tera[1] else 0.0
+            g[9] = 1.0 if battle.used_tera else 0.0
+            g[10] = 1.0 if battle.opponent_used_tera else 0.0
 
         # Weather (4)
         weather_keys = set(battle.weather.keys())
@@ -211,25 +225,25 @@ class VGCStateEncoder:
         g[29] = 1.0 if SideCondition.AURORA_VEIL in osc else 0.0
         g[30] = 1.0 if SideCondition.STEALTH_ROCK in osc else 0.0
 
-        # Alive & HP summary strictly over the 4 brought VGC Pokemon per side
+        # Alive & HP summary strictly over the brought Pokemon per side (4 in VGC, 6 in Doubles OU)
         if battle.teampreview:
             g[31] = 0.0
             my_hp_ratio = 1.0
             opp_hp_ratio = 1.0
         else:
             brought_own = [p for p in battle.team.values() if p.selected_in_teampreview]
-            if len(brought_own) < VGC_BROUGHT_TEAM_SIZE:
-                brought_own = list(battle.team.values())[:VGC_BROUGHT_TEAM_SIZE]
-            my_alive = sum(1 for p in brought_own[:VGC_BROUGHT_TEAM_SIZE] if not p.fainted)
+            if len(brought_own) < brought_size:
+                brought_own = list(battle.team.values())[:brought_size]
+            my_alive = sum(1 for p in brought_own[:brought_size] if not p.fainted)
             opp_revealed = get_revealed_opponent_mons(battle)
             opp_known_fainted = sum(1 for p in opp_revealed if p.fainted)
-            g[31] = (my_alive - max(0, VGC_BROUGHT_TEAM_SIZE - opp_known_fainted)) / float(VGC_BROUGHT_TEAM_SIZE)
+            g[31] = (my_alive - max(0, brought_size - opp_known_fainted)) / float(brought_size)
 
-            my_hp_sum = sum(0.0 if p.fainted else float(np.clip(p.current_hp_fraction, 0.0, 1.0)) for p in brought_own[:VGC_BROUGHT_TEAM_SIZE])
-            opp_unrev = max(0, VGC_BROUGHT_TEAM_SIZE - len(opp_revealed))
+            my_hp_sum = sum(0.0 if p.fainted else float(np.clip(p.current_hp_fraction, 0.0, 1.0)) for p in brought_own[:brought_size])
+            opp_unrev = max(0, brought_size - len(opp_revealed))
             opp_hp_sum = sum(0.0 if p.fainted else float(np.clip(p.current_hp_fraction, 0.0, 1.0)) for p in opp_revealed) + float(opp_unrev)
-            my_hp_ratio = my_hp_sum / float(VGC_BROUGHT_TEAM_SIZE)
-            opp_hp_ratio = opp_hp_sum / float(VGC_BROUGHT_TEAM_SIZE)
+            my_hp_ratio = my_hp_sum / float(brought_size)
+            opp_hp_ratio = opp_hp_sum / float(brought_size)
 
         # Field / Tempo remaining duration fractions (7) -> indices 32..38
         ft = belief.field_timers
@@ -242,11 +256,12 @@ class VGCStateEncoder:
         g[38] = ft["opp_screen_rem"]
 
         # Imperfect-information & speed-uncertainty summaries (9) -> indices 39..47
-        g[39] = belief.opp_revealed_count / float(VGC_BROUGHT_TEAM_SIZE)
-        g[40] = belief.opp_hidden_back_count / float(VGC_BROUGHT_TEAM_SIZE)
+        g[39] = belief.opp_revealed_count / float(brought_size)
+        g[40] = belief.opp_hidden_back_count / float(brought_size)
         g[41] = belief.avg_opp_info_completeness
         g[42] = 1.0 if belief.is_ots_mode else 0.0
-        g[43] = 1.0 if (not battle.opponent_used_tera and not battle.teampreview) else 0.0
+        opp_gimmick_avail = (not opp_used_mega) if is_champ else (not battle.opponent_used_tera)
+        g[43] = 1.0 if (opp_gimmick_avail and not battle.teampreview) else 0.0
 
         # Average P(my_active[slot] outspeeds active opposing Pokemon) under hidden Speed EVs
         opp_active_indices: list[int] = []

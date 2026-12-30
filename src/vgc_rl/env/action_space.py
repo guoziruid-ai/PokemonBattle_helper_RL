@@ -13,7 +13,11 @@ from poke_env.environment.doubles_env import DoublesEnv
 from poke_env.player.battle_order import DoubleBattleOrder, SingleBattleOrder
 
 from vgc_rl.i18n import LangMode, tr_move, tr_species, tr_type
-from vgc_rl.vgc_mechanics import get_effective_tera_type
+from vgc_rl.vgc_mechanics import (
+    get_effective_tera_type,
+    has_team_mega_evolved,
+    is_champions_format,
+)
 
 ACTION_DIM: int = DoublesEnv.get_action_space_size(9)  # 107 for Gen 9
 
@@ -103,11 +107,33 @@ def _fast_pair_compatible(
 
 
 def compute_joint_mask_table(battle: DoubleBattle) -> JointMaskTable:
-    """Compute exact joint legal (a0, a1) pairs compatible with poke-env's strict DoublesEnv."""
+    """Compute exact joint legal (a0, a1) pairs compatible with poke-env's strict DoublesEnv.
+
+    Also enforces official single-gimmick invariants (at most 1 Mega Evolution per side per battle,
+    at most 1 Terastallization per side per battle, and no Terastallization in Pokémon Champions)
+    even if a custom scenario or live stream leaves stale gimmick flags.
+    """
     raw0 = DoublesEnv.get_action_mask_individual(battle, 0)
     raw1 = DoublesEnv.get_action_mask_individual(battle, 1)
-    cand0 = [i for i, v in enumerate(raw0) if v]
-    cand1 = [i for i, v in enumerate(raw1) if v]
+
+    mega_locked = bool(getattr(battle, "used_mega_evolve", False)) or has_team_mega_evolved(
+        battle.team.values()
+    )
+    tera_locked = (
+        bool(getattr(battle, "used_tera", False))
+        or is_champions_format(getattr(battle, "format", None))
+        or any(bool(getattr(m, "is_terastallized", False)) for m in battle.team.values())
+    )
+
+    def _allow_action(a: int) -> bool:
+        if mega_locked and is_mega_action(a):
+            return False
+        if tera_locked and is_tera_action(a):
+            return False
+        return True
+
+    cand0 = [i for i, v in enumerate(raw0) if v and _allow_action(i)]
+    cand1 = [i for i, v in enumerate(raw1) if v and _allow_action(i)]
 
     slot0_mask = np.zeros(ACTION_DIM, dtype=np.float32)
     slot1_given_0: dict[int, np.ndarray] = {}

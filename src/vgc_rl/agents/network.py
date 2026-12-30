@@ -381,6 +381,66 @@ class VGCAutoregressivePolicy(nn.Module):
         value_mean = quantiles.mean(dim=-1)
         return joint_log_prob, joint_entropy, quantiles, value_mean, opp_brought_logits
 
+    def evaluate_episode_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        a0_seq: torch.Tensor,
+        a1_seq: torch.Tensor,
+        mask0_seq: torch.Tensor,
+        mask1_seq: torch.Tensor,
+        init_hidden: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact sequential Truncated-BPTT evaluation over a single episode trajectory (T, ...).
+
+        Eliminates stale rollout hidden states in Recurrent PPO by recomputing ``belief_gru``
+        hidden states sequentially under current network weights while vectorizing the
+        entity Transformer and output heads across all ``T`` timesteps.
+        """
+        t_len = obs_seq.shape[0]
+        global_vec = obs_seq[:, : self.global_dim]
+        mons_flat = obs_seq[:, self.global_dim :].reshape(t_len, 2 * NUM_SLOTS_PER_SIDE, self.mon_dim)
+        g_tok = self.global_proj(global_vec).unsqueeze(1)
+        m_toks = self.mon_proj(mons_flat)
+        encoded = self.transformer(torch.cat([g_tok, m_toks], dim=1) + self.token_pos_emb)
+        g_out = encoded[:, 0, :]
+        my_out = encoded[:, 1 : 1 + NUM_SLOTS_PER_SIDE, :].mean(dim=1)
+        opp_out = encoded[:, 1 + NUM_SLOTS_PER_SIDE :, :].mean(dim=1)
+        frame_ctxs = self.context_proj(torch.cat([g_out, my_out, opp_out], dim=-1))  # (T, d)
+
+        if self.config.use_recurrent_belief:
+            h = (
+                init_hidden.to(frame_ctxs.device, dtype=frame_ctxs.dtype).reshape(1, -1)
+                if init_hidden is not None
+                else self.init_hidden(1, device=frame_ctxs.device)
+            )
+            h_list = []
+            for t in range(t_len):
+                f_t = frame_ctxs[t : t + 1]
+                h = self.belief_norm(self.belief_gru(f_t, h) + 0.5 * f_t)
+                h_list.append(h)
+            h_seq = torch.cat(h_list, dim=0)  # (T, d)
+        else:
+            h_seq = frame_ctxs
+
+        opp_brought_logits = self.opp_brought_head(h_seq)
+        if self.config.use_aux_belief_head:
+            ctx_seq = h_seq + 0.15 * torch.tanh(self.belief_feedback(torch.sigmoid(opp_brought_logits)))
+        else:
+            ctx_seq = h_seq
+
+        logits0 = self.slot0_head(ctx_seq)
+        a0_emb = self.action0_embed(a0_seq.long())
+        logits1 = self.slot1_head(torch.cat([ctx_seq, a0_emb], dim=-1))
+
+        dist0 = Categorical(logits=_masked_logits(logits0, mask0_seq))
+        dist1 = Categorical(logits=_masked_logits(logits1, mask1_seq))
+
+        joint_log_prob = dist0.log_prob(a0_seq) + dist1.log_prob(a1_seq)
+        joint_entropy = dist0.entropy() + dist1.entropy()
+        quantiles = self.quantile_head(ctx_seq)
+        value_mean = quantiles.mean(dim=-1)
+        return joint_log_prob, joint_entropy, quantiles, value_mean, opp_brought_logits
+
     def evaluate_actions(
         self,
         obs: torch.Tensor,

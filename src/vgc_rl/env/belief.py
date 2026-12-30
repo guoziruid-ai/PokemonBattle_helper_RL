@@ -19,6 +19,7 @@ import numpy as np
 
 from poke_env.battle.double_battle import DoubleBattle
 from poke_env.battle.field import Field
+from poke_env.battle.move import Move
 from poke_env.battle.pokemon import Pokemon
 from poke_env.battle.side_condition import SideCondition
 from poke_env.battle.weather import Weather
@@ -28,9 +29,13 @@ from vgc_rl.vgc_mechanics import (
     REDIRECTION_MOVES,
     SPEED_CONTROL_MOVES,
     VGC_BROUGHT_TEAM_SIZE,
+    _norm_id,
+    _speed_multiplier,
     compute_outspeed_probability,
     get_effective_tera_type,
+    get_format_brought_size,
     get_merged_opponent_roster,
+    get_move_effective_priority,
     get_revealed_opponent_mons,
     get_speed_ev_bounds,
     is_opponent_mon_revealed,
@@ -143,14 +148,24 @@ class VGCBeliefTracker:
         self.max_cached_battles = max_cached_battles
         self._states: dict[str, _BattleHistoryState] = {}
 
-    def reset_battle(self, battle_tag: str) -> None:
+    def reset_battle(self, battle_tag: str, player_role: Optional[str] = None) -> None:
+        if player_role:
+            self._states.pop(f"{battle_tag}::{player_role}", None)
+            return
         self._states.pop(battle_tag, None)
+        for k in [k for k in self._states if k.startswith(f"{battle_tag}::")]:
+            self._states.pop(k, None)
 
     def clear(self) -> None:
         self._states.clear()
 
+    def _state_key(self, battle: DoubleBattle) -> str:
+        base_tag = getattr(battle, "battle_tag", None) or f"battle_{id(battle)}"
+        role = getattr(battle, "player_role", None) or "p1"
+        return f"{base_tag}::{role}"
+
     def _get_state(self, battle: DoubleBattle) -> _BattleHistoryState:
-        tag = getattr(battle, "battle_tag", None) or f"battle_{id(battle)}"
+        tag = self._state_key(battle)
         st = self._states.get(tag)
         if st is None:
             if len(self._states) >= self.max_cached_battles:
@@ -167,18 +182,109 @@ class VGCBeliefTracker:
         *,
         faster_than_raw_speed: Optional[float] = None,
         slower_than_raw_speed: Optional[float] = None,
+        player_role: Optional[str] = None,
     ) -> None:
-        """Tighten hidden opponent raw Speed EV bounds from observed turn-order evidence."""
-        st = self._states.get(battle_tag)
-        if st is None:
+        """Tighten hidden opponent raw Speed EV/SP bounds from observed turn-order evidence."""
+        targets: list[_BattleHistoryState] = []
+        if player_role:
+            st = self._states.get(f"{battle_tag}::{player_role}")
+            if st is not None:
+                targets.append(st)
+        else:
+            for k, st in self._states.items():
+                if k == battle_tag or k.startswith(f"{battle_tag}::"):
+                    targets.append(st)
+        if not targets:
             return
         key = opp_base_species.lower()
-        if faster_than_raw_speed is not None:
-            prev = st.opp_speed_low.get(key, 0.0)
-            st.opp_speed_low[key] = max(prev, float(faster_than_raw_speed))
-        if slower_than_raw_speed is not None:
-            prev = st.opp_speed_high.get(key, 9999.0)
-            st.opp_speed_high[key] = min(prev, float(slower_than_raw_speed))
+        for st in targets:
+            if faster_than_raw_speed is not None:
+                prev = st.opp_speed_low.get(key, 0.0)
+                st.opp_speed_low[key] = max(prev, float(faster_than_raw_speed))
+            if slower_than_raw_speed is not None:
+                prev = st.opp_speed_high.get(key, 9999.0)
+                st.opp_speed_high[key] = min(prev, float(slower_than_raw_speed))
+
+    def observe_turn_protocol(
+        self,
+        battle: DoubleBattle,
+        replay_slice: list[list[str]],
+    ) -> None:
+        """Automatically infer opponent raw Speed EV/SP bounds from observed Showdown turn move order.
+
+        Inspired by Foul Play / Pokemon_RL_system's ``check_speed_ranges``: compares consecutive
+        equal-priority moves executed during the same turn when Trick Room and priority-bending
+        effects (After You / Quash / Quick Claw / Custap Berry) did not interfere.
+        """
+        if not replay_slice or battle.teampreview:
+            return
+        if Field.TRICK_ROOM in battle.fields:
+            return
+
+        # Skip turns with speed-order overrides or mid-turn speed/tailwind changes
+        skip_moves = {"afteryou", "quash", "instruct", "trickroom", "tailwind", "icywind", "electroweb", "thunderwave"}
+        for parts in replay_slice:
+            if len(parts) < 2:
+                continue
+            cmd = parts[1]
+            if cmd == "-activate" and len(parts) >= 4 and any(tok in parts[3].lower() for tok in ("quick claw", "quick draw", "custap")):
+                return
+            if cmd == "move" and len(parts) >= 4 and _norm_id(parts[3]) in skip_moves:
+                return
+
+        my_role = (getattr(battle, "player_role", None) or "p1").lower()
+        # Map ident -> Pokemon object
+        own_map: dict[str, Pokemon] = {}
+        opp_map: dict[str, Pokemon] = {}
+        for m in battle.team.values():
+            own_map[(m.name or m.species).lower()] = m
+            own_map[(m.base_species or m.species).lower()] = m
+        for m in battle.opponent_team.values():
+            opp_map[(m.name or m.species).lower()] = m
+            opp_map[(m.base_species or m.species).lower()] = m
+
+        move_events: list[tuple[bool, Pokemon, int]] = []
+        for parts in replay_slice:
+            if len(parts) >= 4 and parts[1] == "move":
+                ident = parts[2].strip()
+                is_own = ident.lower().startswith(my_role)
+                raw_name = ident.split(":", 1)[1].strip().lower() if ":" in ident else ident.lower()
+                mon = (own_map if is_own else opp_map).get(raw_name)
+                if mon is None:
+                    continue
+                mid = _norm_id(parts[3])
+                try:
+                    mv = Move(mid, gen=battle.gen)
+                    prio = get_move_effective_priority(mv, mon, battle)
+                except Exception:
+                    prio = 0
+                move_events.append((is_own, mon, prio))
+
+        if len(move_events) < 2:
+            return
+        st = self._get_state(battle)
+        for i in range(len(move_events) - 1):
+            own_a, mon_a, prio_a = move_events[i]
+            own_b, mon_b, prio_b = move_events[i + 1]
+            if own_a == own_b or prio_a != prio_b:
+                continue
+            my_mon = mon_a if own_a else mon_b
+            opp_mon = mon_b if own_a else mon_a
+            my_raw = (my_mon.stats or {}).get("spe")
+            if not my_raw or my_raw <= 0:
+                continue
+            my_eff = float(my_raw) * _speed_multiplier(my_mon, battle, is_own=True)
+            opp_mult = max(0.25, _speed_multiplier(opp_mon, battle, is_own=False))
+            implied_opp_raw = my_eff / opp_mult
+            opp_key = (opp_mon.base_species or opp_mon.species).lower()
+            if own_a:
+                # Our mon moved BEFORE opponent mon at equal priority => opp raw speed <= implied_opp_raw
+                prev_hi = st.opp_speed_high.get(opp_key, 9999.0)
+                st.opp_speed_high[opp_key] = min(prev_hi, implied_opp_raw)
+            else:
+                # Opponent mon moved BEFORE our mon at equal priority => opp raw speed >= implied_opp_raw
+                prev_lo = st.opp_speed_low.get(opp_key, 0.0)
+                st.opp_speed_low[opp_key] = max(prev_lo, implied_opp_raw)
 
     def _update_timers(self, battle: DoubleBattle, st: _BattleHistoryState) -> dict[str, float]:
         turn = int(battle.turn)
@@ -191,6 +297,19 @@ class VGCBeliefTracker:
                 "opp_tailwind_rem": 0.0,
                 "my_screen_rem": 0.0,
                 "opp_screen_rem": 0.0,
+            }
+
+        # Honor explicit scenario remaining timers when present (L1 Sandbox)
+        sc_timers = getattr(battle, "_scenario_timers", None)
+        if isinstance(sc_timers, dict):
+            return {
+                "weather_rem": float(np.clip(float(sc_timers.get("weather_turns", 0)) / 5.0, 0.0, 1.0)),
+                "terrain_rem": float(np.clip(float(sc_timers.get("terrain_turns", 0)) / 5.0, 0.0, 1.0)),
+                "trick_room_rem": float(np.clip(float(sc_timers.get("trick_room_turns", 0)) / 5.0, 0.0, 1.0)),
+                "my_tailwind_rem": float(np.clip(float(sc_timers.get("my_tailwind_turns", 0)) / 4.0, 0.0, 1.0)),
+                "opp_tailwind_rem": float(np.clip(float(sc_timers.get("opp_tailwind_turns", 0)) / 4.0, 0.0, 1.0)),
+                "my_screen_rem": float(np.clip(max(float(sc_timers.get("my_reflect_turns", 0)), float(sc_timers.get("my_lightscreen_turns", 0))) / 5.0, 0.0, 1.0)),
+                "opp_screen_rem": float(np.clip(max(float(sc_timers.get("opp_reflect_turns", 0)), float(sc_timers.get("opp_lightscreen_turns", 0))) / 5.0, 0.0, 1.0)),
             }
 
         def _sync_dict(active_names: set[str], store: dict[str, int]) -> None:
@@ -210,6 +329,13 @@ class VGCBeliefTracker:
         _sync_dict(f_names, st.field_start)
         _sync_dict(my_sc_names, st.my_sc_start)
         _sync_dict(opp_sc_names, st.opp_sc_start)
+
+        # Detect duration-extending held items (Light Clay / Weather Rocks / Terrain Extender)
+        all_mons = list(battle.team.values()) + list(battle.opponent_team.values())
+        weather_dur = 8 if any((m.item or "").lower() in {"heatrock", "damprock", "smoothrock", "icyrock"} for m in all_mons) else 5
+        terrain_dur = 8 if any((m.item or "").lower() == "terrainextender" for m in all_mons) else 5
+        my_scr_dur = 8 if any((m.item or "").lower() == "lightclay" for m in battle.team.values()) else 5
+        opp_scr_dur = 8 if any((m.item or "").lower() == "lightclay" for m in battle.opponent_team.values()) else 5
 
         def _rem_frac(names: set[str], store: dict[str, int], duration: int, filter_set: Optional[set[str]] = None) -> float:
             best = 0.0
@@ -234,13 +360,13 @@ class VGCBeliefTracker:
             SideCondition.AURORA_VEIL.name,
         }
         return {
-            "weather_rem": _rem_frac(w_names, st.weather_start, 5),
-            "terrain_rem": _rem_frac(f_names, st.field_start, 5, terrain_keys),
+            "weather_rem": _rem_frac(w_names, st.weather_start, weather_dur),
+            "terrain_rem": _rem_frac(f_names, st.field_start, terrain_dur, terrain_keys),
             "trick_room_rem": _rem_frac(f_names, st.field_start, 5, {Field.TRICK_ROOM.name}),
             "my_tailwind_rem": _rem_frac(my_sc_names, st.my_sc_start, 4, {SideCondition.TAILWIND.name}),
             "opp_tailwind_rem": _rem_frac(opp_sc_names, st.opp_sc_start, 4, {SideCondition.TAILWIND.name}),
-            "my_screen_rem": _rem_frac(my_sc_names, st.my_sc_start, 5, screen_keys),
-            "opp_screen_rem": _rem_frac(opp_sc_names, st.opp_sc_start, 5, screen_keys),
+            "my_screen_rem": _rem_frac(my_sc_names, st.my_sc_start, my_scr_dur, screen_keys),
+            "opp_screen_rem": _rem_frac(opp_sc_names, st.opp_sc_start, opp_scr_dur, screen_keys),
         }
 
     def _compute_prior_brought_weight(
@@ -363,6 +489,7 @@ class VGCBeliefTracker:
             hide_unrevealed_opp = True
         st = self._get_state(battle)
         turn = int(battle.turn)
+        brought_size = get_format_brought_size(battle)
         opp_roster = get_merged_opponent_roster(battle)
         revealed_mons = get_revealed_opponent_mons(battle)
         revealed_keys = {(m.base_species or m.species).lower() for m in revealed_mons}
@@ -373,19 +500,19 @@ class VGCBeliefTracker:
                 if act is None:
                     continue
                 key = (act.base_species or act.species).lower()
-                if key and key not in st.opp_revealed_order and len(st.opp_revealed_order) < VGC_BROUGHT_TEAM_SIZE:
+                if key and key not in st.opp_revealed_order and len(st.opp_revealed_order) < brought_size:
                     st.opp_revealed_order.append(key)
                 if turn == 1 and key and key not in st.opp_leads_bases and len(st.opp_leads_bases) < 2:
                     st.opp_leads_bases.append(key)
             for m in revealed_mons:
                 key = (m.base_species or m.species).lower()
-                if key and key not in st.opp_revealed_order and len(st.opp_revealed_order) < VGC_BROUGHT_TEAM_SIZE:
+                if key and key not in st.opp_revealed_order and len(st.opp_revealed_order) < brought_size:
                     st.opp_revealed_order.append(key)
         st.last_turn = turn
 
-        # Count revealed (capped at 4) & compute posterior brought probs for unrevealed slots
-        num_revealed = min(VGC_BROUGHT_TEAM_SIZE, len(revealed_keys))
-        rem_hidden = max(0, VGC_BROUGHT_TEAM_SIZE - num_revealed)
+        # Count revealed (capped at brought_size) & compute posterior brought probs for unrevealed slots
+        num_revealed = min(brought_size, len(revealed_keys))
+        rem_hidden = max(0, brought_size - num_revealed)
 
         unrev_weights: dict[str, float] = {}
         for mon in opp_roster:

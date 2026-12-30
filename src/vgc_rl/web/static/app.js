@@ -20,6 +20,9 @@ const state = {
   simSessionId: null,
   simData: null,
   turnCollapsedMap: {},
+  feedOrder: "desc",
+  feedFilter: "all",
+  feedUnbounded: false,
   selectedA0: null,
   selectedA1: null,
   liveData: null,
@@ -745,7 +748,9 @@ function renderBoardHtml(analysis) {
       return `<div class="stage-mon ${isOpp ? "opp" : ""}"><div class="stage-mon-info"><div class="mon-meta">${slotLbl}: ${L("空位", "Empty")}</div></div></div>`;
     }
     const pct = Math.round((m.fainted ? 0 : m.hp_fraction) * 100);
-    const tera = m.tera_type
+    const isMegaMon = Boolean(m.is_mega) || /mega/i.test(String(m.species || ""));
+    const megaChip = isMegaMon ? `<span class="tag-chip purple">🧬 ${L("超级进化", "Mega")}</span>` : "";
+    const tera = (!isMegaMon && m.tera_type && board.gimmick_mode !== "mega")
       ? `<span class="tag-chip ${m.is_terastallized ? "purple" : ""}">${m.is_terastallized ? L("✦太晶:", "✦Tera:") : L("太晶:", "Tera:")}${escHtml(fmtPair(m.tera_type_zh, m.tera_type))}</span>`
       : "";
     const statusChip = m.status ? `<span class="tag-chip amber">${escHtml(state.lang === "en" ? m.status : (m.status_zh || m.status))}</span>` : "";
@@ -765,7 +770,7 @@ function renderBoardHtml(analysis) {
             <span style="color:${hpColor(pct / 100)};">${pct}%</span>
           </div>
           <div class="hp-track"><div class="hp-fill" style="width:${pct}%;background:${hpColor(pct / 100)};"></div></div>
-          <div style="margin-bottom:2px;">${tera}${statusChip}${boosts ? `<span class="tag-chip">${escHtml(boosts)}</span>` : ""}</div>
+          <div style="margin-bottom:2px;">${megaChip}${tera}${statusChip}${boosts ? `<span class="tag-chip">${escHtml(boosts)}</span>` : ""}</div>
           <div class="mon-meta">${escHtml((state.lang === "en" ? m.types : (m.types_zh || m.types)).join("/") + (item ? ` | ${item}` : "") + (ab ? ` | ${ab}` : ""))}</div>
         </div>
       </div>
@@ -808,13 +813,22 @@ function renderBoardHtml(analysis) {
     `;
   };
 
+  const isMegaMode = board.gimmick_mode === "mega";
+  const broughtCap = Math.max(4, Number(board.my_alive_count || 0), Number(board.opp_alive_estimate || 0));
+  const oppGimmickBadge = isMegaMode
+    ? `<span class="tag-chip ${board.opp_used_mega ? "" : "purple"}">🧬 ${board.opp_used_mega ? L("敌Mega已交 (限1次)", "P2 Mega Used (1/1)") : L("敌Mega可用 (1次)", "P2 Mega Ready (1/1)")}</span>`
+    : `<span class="tag-chip">${board.opp_used_tera ? L("敌太晶已交", "P2 Tera Used") : L("敌太晶可用", "P2 Tera Ready")}</span>`;
+  const myGimmickBadge = isMegaMode
+    ? `<span class="tag-chip ${board.my_used_mega ? "" : "purple"}">🧬 ${board.my_used_mega ? L("己Mega已交 (限1次)", "P1 Mega Used (1/1)") : L("己Mega可用 (1次)", "P1 Mega Ready (1/1)")}</span>`
+    : `<span class="tag-chip">${board.my_used_tera ? L("己太晶已交", "P1 Tera Used") : L("己太晶可用", "P1 Tera Ready")}</span>`;
+
   return `
     <div class="${detectStageClasses(board)}">
       <div class="stage-env-bar">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="tag-chip red">${L(`对手 P2 存活 ${board.opp_alive_estimate}/4`, `P2 Alive ${board.opp_alive_estimate}/4`)}</span>
-          ${renderPokeballStrip(board.opp_alive_estimate, 4, oppRevCount)}
-          <span class="tag-chip">${board.opp_used_tera ? L("敌太晶已交", "P2 Tera Used") : L("敌太晶可用", "P2 Tera Ready")}</span>
+          <span class="tag-chip red">${L(`对手 P2 存活 ${board.opp_alive_estimate}/${broughtCap}`, `P2 Alive ${board.opp_alive_estimate}/${broughtCap}`)}</span>
+          ${renderPokeballStrip(board.opp_alive_estimate, broughtCap, oppRevCount)}
+          ${oppGimmickBadge}
           ${oppSc.map((s) => `<span class="tag-chip amber">${L("敌:", "P2:")}${escHtml(s)}</span>`).join("")}
         </div>
         <div>
@@ -854,9 +868,9 @@ function renderBoardHtml(analysis) {
 
       <div class="stage-env-bar" style="margin-top:8px;margin-bottom:0;">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="tag-chip blue">${L(`己方 P1 存活 ${board.my_alive_count}/4`, `P1 Alive ${board.my_alive_count}/4`)}</span>
-          ${renderPokeballStrip(board.my_alive_count, 4, 4)}
-          <span class="tag-chip">${board.my_used_tera ? L("己太晶已交", "P1 Tera Used") : L("己太晶可用", "P1 Tera Ready")}</span>
+          <span class="tag-chip blue">${L(`己方 P1 存活 ${board.my_alive_count}/${broughtCap}`, `P1 Alive ${board.my_alive_count}/${broughtCap}`)}</span>
+          ${renderPokeballStrip(board.my_alive_count, broughtCap, broughtCap)}
+          ${myGimmickBadge}
           ${mySc.map((s) => `<span class="tag-chip green">${L("己:", "P1:")}${escHtml(s)}</span>`).join("")}
         </div>
         <div class="mon-meta">
@@ -1113,13 +1127,87 @@ function renderRngDetailsHtml(f, isEn) {
   return `<ul class="turn-ev-list" style="color:#fef3c7;border-top-color:rgba(250,204,21,0.25);">${rngEvents.map((e) => `<li>${escHtml(e)}</li>`).join("")}</ul>`;
 }
 
+function _feedHasNotableRng(f) {
+  const c = f.rng_counts || {};
+  if ((c.crit || 0) > 0 || (c.miss || 0) > 0 || (c.cant || 0) > 0 || (c.secondary || 0) > 0 || (c.protect_fail || 0) > 0 || (c.speed_tie || 0) > 0) {
+    return true;
+  }
+  return (f.rng_details || []).some((d) => d.severity === "red" || d.severity === "amber" || d.kind === "crit" || d.kind === "speed_tie");
+}
+
+function _filterTurnFeed(feed) {
+  const list = feed || [];
+  if (state.feedFilter === "rng") return list.filter(_feedHasNotableRng);
+  if (state.feedFilter === "key") {
+    return list.filter((f) => {
+      const dWp = Math.abs((f.win_prob_after || 0.5) - (f.win_prob_before || 0.5));
+      return Number(f.regret || 0) >= 0.25 || dWp >= 0.12 || ["Blunder", "Suboptimal", "Risky"].includes(f.tag);
+    });
+  }
+  return list;
+}
+
+function renderTurnFeedNav(feed) {
+  const nav = document.getElementById("sim-turn-nav");
+  const badge = document.getElementById("sim-feed-count-badge");
+  const full = feed || [];
+  const maxTurn = full.reduce((acc, f) => Math.max(acc, Number(f.turn || 0)), 0);
+  if (badge) {
+    badge.textContent = full.length
+      ? L(`共 ${full.length} 步 · Turn 1–${maxTurn}`, `${full.length} steps · T1–T${maxTurn}`)
+      : "0";
+  }
+  if (!nav) return;
+  if (!full.length) {
+    nav.style.display = "none";
+    nav.innerHTML = "";
+    return;
+  }
+  const tagMap = { Optimal: "green", Good: "blue", Creative: "purple", Risky: "amber", Suboptimal: "amber", Blunder: "red" };
+  nav.style.display = "flex";
+  nav.innerHTML = full.map((f) => {
+    const tCol = tagMap[f.tag] || "blue";
+    const lbl = f.phase === "teampreview_leads"
+      ? "TP1"
+      : (f.phase === "teampreview_back" ? "TP2" : (f.phase === "force_switch" ? `T${f.turn}*` : `T${f.turn}`));
+    const hasRng = _feedHasNotableRng(f);
+    return `<button type="button" class="turn-nav-pill tag-${tCol} ${hasRng ? "has-rng" : ""}" data-nav-step="${f.step}" title="Step #${f.step} · Turn ${f.turn} (${escHtml(f.tag)})">${lbl}</button>`;
+  }).join("");
+
+  nav.querySelectorAll("[data-nav-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const stepKey = btn.dataset.navStep;
+      // If currently filtered out, reset filter to All so target turn is always reachable
+      if (state.feedFilter !== "all") {
+        state.feedFilter = "all";
+        const flt = document.getElementById("sim-feed-filter");
+        if (flt) flt.value = "all";
+      }
+      state.turnCollapsedMap[stepKey] = false;
+      refreshTurnFeedUi();
+      const card = document.querySelector(`#sim-turn-feed .turn-card[data-turn-step="${stepKey}"]`);
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        card.classList.add("flash-focus");
+        setTimeout(() => card.classList.remove("flash-focus"), 1100);
+      }
+    });
+  });
+}
+
 function renderSplitTurnFeed(feed) {
   if (!feed || !feed.length) return `<div style="color:var(--muted);padding:10px;">${T("sim_feed_empty")}</div>`;
+  const filtered = _filterTurnFeed(feed);
+  if (!filtered.length) {
+    return `<div style="color:var(--muted);padding:10px;">${L("当前筛选条件下无匹配回合（请切换回「全部回合」或点击上方回合导航跳转）", "No turns match current filter (switch back to All Turns or click a turn pill above)")}</div>`;
+  }
+  const ordered = state.feedOrder === "asc" ? [...filtered] : [...filtered].reverse();
+  const newestStep = String(feed[feed.length - 1].step);
   const isEn = state.lang === "en";
-  return [...feed].reverse().map((f, revIdx) => {
+  return ordered.map((f) => {
     const stepKey = String(f.step);
     // Keep newest turn expanded by default; respect explicit user collapse/expand toggles
-    const isCollapsed = stepKey in state.turnCollapsedMap ? Boolean(state.turnCollapsedMap[stepKey]) : (revIdx > 0);
+    const isCollapsed = stepKey in state.turnCollapsedMap ? Boolean(state.turnCollapsedMap[stepKey]) : (stepKey !== newestStep);
     const tagCol = { Optimal: "green", Good: "blue", Creative: "purple", Risky: "amber", Suboptimal: "amber", Blunder: "red" }[f.tag] || "";
     const wpBefore = Math.round((f.win_prob_before || 0.5) * 100);
     const wpAfter = Math.round((f.win_prob_after || 0.5) * 100);
@@ -1200,6 +1288,24 @@ function renderSplitTurnFeed(feed) {
   }).join("");
 }
 
+function refreshTurnFeedUi() {
+  const feed = state.simData?.turn_feed || [];
+  const container = document.getElementById("sim-turn-feed");
+  if (container) {
+    container.classList.toggle("unbounded", Boolean(state.feedUnbounded));
+    container.innerHTML = renderSplitTurnFeed(feed);
+  }
+  const ordBtn = document.getElementById("btn-feed-order");
+  if (ordBtn) ordBtn.textContent = state.feedOrder === "asc" ? T("btn_feed_order_asc") : T("btn_feed_order_desc");
+  const unbBtn = document.getElementById("btn-feed-unbounded");
+  if (unbBtn) {
+    unbBtn.textContent = state.feedUnbounded ? T("btn_feed_unbounded_on") : T("btn_feed_unbounded_off");
+    unbBtn.classList.toggle("primary", Boolean(state.feedUnbounded));
+  }
+  renderTurnFeedNav(feed);
+  bindTurnFeedHandlers();
+}
+
 function bindTurnFeedHandlers() {
   const container = document.getElementById("sim-turn-feed");
   if (!container) return;
@@ -1210,8 +1316,7 @@ function bindTurnFeedHandlers() {
       const nextCollapsed = card ? !card.classList.contains("collapsed") : true;
       state.turnCollapsedMap[k] = nextCollapsed;
       if (state.simData) {
-        container.innerHTML = renderSplitTurnFeed(state.simData.turn_feed);
-        bindTurnFeedHandlers();
+        refreshTurnFeedUi();
       }
     });
   });
@@ -1245,15 +1350,28 @@ async function rewindSimToStep(stepIndex) {
 document.getElementById("btn-feed-expand-all")?.addEventListener("click", () => {
   if (!state.simData?.turn_feed?.length) return;
   state.simData.turn_feed.forEach((f) => { state.turnCollapsedMap[String(f.step)] = false; });
-  document.getElementById("sim-turn-feed").innerHTML = renderSplitTurnFeed(state.simData.turn_feed);
-  bindTurnFeedHandlers();
+  refreshTurnFeedUi();
 });
 
 document.getElementById("btn-feed-collapse-all")?.addEventListener("click", () => {
   if (!state.simData?.turn_feed?.length) return;
   state.simData.turn_feed.forEach((f) => { state.turnCollapsedMap[String(f.step)] = true; });
-  document.getElementById("sim-turn-feed").innerHTML = renderSplitTurnFeed(state.simData.turn_feed);
-  bindTurnFeedHandlers();
+  refreshTurnFeedUi();
+});
+
+document.getElementById("btn-feed-order")?.addEventListener("click", () => {
+  state.feedOrder = state.feedOrder === "desc" ? "asc" : "desc";
+  refreshTurnFeedUi();
+});
+
+document.getElementById("btn-feed-unbounded")?.addEventListener("click", () => {
+  state.feedUnbounded = !state.feedUnbounded;
+  refreshTurnFeedUi();
+});
+
+document.getElementById("sim-feed-filter")?.addEventListener("change", (e) => {
+  state.feedFilter = e.target.value || "all";
+  refreshTurnFeedUi();
 });
 
 document.getElementById("btn-sim-undo-last")?.addEventListener("click", () => {
@@ -1384,8 +1502,7 @@ function renderSimState(data) {
   document.getElementById("sim-heatmap-container").innerHTML = renderHeatmapHtml(an);
   document.getElementById("sim-pv-box").innerHTML = renderPvHtml(an);
   document.getElementById("sim-audit-box").innerHTML = renderAuditHtml(an);
-  document.getElementById("sim-turn-feed").innerHTML = renderSplitTurnFeed(data.turn_feed);
-  bindTurnFeedHandlers();
+  refreshTurnFeedUi();
 }
 
 async function sendHumanAction(payload) {
@@ -1553,6 +1670,10 @@ function applyScenarioPreset(presetId) {
   document.getElementById("sc-opp-ls").checked = Boolean(p.opp_lightscreen);
   document.getElementById("sc-my-tera-used").checked = Boolean(p.my_used_tera);
   document.getElementById("sc-opp-tera-used").checked = Boolean(p.opp_used_tera);
+  const myMegaEl = document.getElementById("sc-my-mega-used");
+  const oppMegaEl = document.getElementById("sc-opp-mega-used");
+  if (myMegaEl) myMegaEl.checked = Boolean(p.my_used_mega);
+  if (oppMegaEl) oppMegaEl.checked = Boolean(p.opp_used_mega);
   document.getElementById("sc-export-links").innerHTML = "";
   renderScenarioMonsEditor();
 }
@@ -1578,6 +1699,19 @@ async function replaceScenarioMonSpecies(side, idx, rawSpecies) {
   const list = side === "my" ? state.scenarioSpec.my_team : state.scenarioSpec.opp_team;
   const mon = list[idx];
   if (!mon || !rawSpecies) return;
+  const isMegaCandidate = /-mega|mega[xyz]?$/i.test(String(rawSpecies).replace(/\s+/g, ""));
+  if (isMegaCandidate) {
+    const otherMega = list.find((m, i) => i !== idx && /-mega|mega[xyz]?$/i.test(String(m.species || "").replace(/\s+/g, "")));
+    if (otherMega) {
+      alert(L(
+        `规则限制：单场对战每方最多只能有 1 只宝可梦触发超级进化！当前同侧已存在 ${trEntity("species", otherMega.species)}，请先将其改回普通形态后再切换。`,
+        `Rule limit: At most 1 Mega-Evolved Pokémon per side! ${otherMega.species} is already Mega-Evolved on this side.`
+      ));
+      return;
+    }
+    const megaChk = document.getElementById(side === "my" ? "sc-my-mega-used" : "sc-opp-mega-used");
+    if (megaChk) megaChk.checked = true;
+  }
   try {
     const det = await api(`/api/species/${encodeURIComponent(rawSpecies)}`);
     if (det.found) {
@@ -1803,6 +1937,8 @@ function collectScenarioPayload() {
     opp_lightscreen: document.getElementById("sc-opp-ls").checked,
     my_used_tera: document.getElementById("sc-my-tera-used").checked,
     opp_used_tera: document.getElementById("sc-opp-tera-used").checked,
+    my_used_mega: Boolean(document.getElementById("sc-my-mega-used")?.checked),
+    opp_used_mega: Boolean(document.getElementById("sc-opp-mega-used")?.checked),
     lookahead_depth: Number(document.getElementById("sc-depth").value),
     risk_mode: document.getElementById("sc-risk").value,
     lang: state.lang,

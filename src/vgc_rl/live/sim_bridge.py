@@ -25,11 +25,19 @@ from typing import Any, Optional
 import numpy as np
 
 from poke_env.battle.double_battle import DoubleBattle
+from poke_env.data import GenData
 from poke_env.teambuilder import Teambuilder
 
 from vgc_rl.config import DEFAULT_SHOWDOWN_DIR, PROJECT_ROOT
 from vgc_rl.env.vgc_env import VGCDoublesEnv
 from vgc_rl.teams import TeamEntry
+from vgc_rl.vgc_mechanics import (
+    _norm_id,
+    get_format_brought_size,
+    get_mega_target_species,
+    has_team_mega_evolved,
+    is_mega_species,
+)
 
 WORKER_SCRIPT_PATH = PROJECT_ROOT / "tools" / "showdown_sim_worker.js"
 
@@ -47,6 +55,7 @@ def _apply_showteam_packed(b: DoubleBattle, role: str, packed_str: str) -> None:
     )
     if not teampreview_team:
         return
+    is_opp_side = bool(b.player_role and role != b.player_role)
     used_indices: set[int] = set()
     for preview_mon in teampreview_team:
         matched = None
@@ -67,8 +76,140 @@ def _apply_showteam_packed(b: DoubleBattle, role: str, packed_str: str) -> None:
         try:
             mon = b.get_pokemon(f"{role}: {ident_name}", details=preview_mon._last_details)
             mon._update_from_teambuilder(matched)
+            # Even in official VGC OTS, opponent EVs/IVs/Nature remain hidden; never leak or lock 0-EV stats.
+            if is_opp_side:
+                mon._stats = {}
+                mon._evs = None
+                mon._ivs = None
+                mon._nature = None
         except Exception:
             continue
+
+
+def _sync_mega_flags(b: DoubleBattle) -> None:
+    """Guarantee strict single-Mega state flags on DoubleBattle after protocol/request updates."""
+    if has_team_mega_evolved(b.team.values()) or getattr(b, "used_mega_evolve", False):
+        b._used_mega_evolve = True
+        if isinstance(getattr(b, "_can_mega_evolve", None), list):
+            b._can_mega_evolve = [False] * len(b._can_mega_evolve)
+    if has_team_mega_evolved(b.opponent_team.values()):
+        b._opponent_used_mega_evolve = True
+
+
+def apply_showdown_protocol_line(
+    b: DoubleBattle,
+    parts: list[str],
+    *,
+    ots_mode: bool = True,
+) -> bool:
+    """Feed one split Showdown protocol line into a poke-env DoubleBattle with full Gen 9 / Champions fidelity.
+
+    Fixes three poke-env 0.17.x bugs:
+    1. ``|win|`` and ``|tie`` raise NotImplementedError in AbstractBattle.parse_message() -> explicitly
+       invoke ``b.won_by()`` / ``b.tied()`` and preserve the line in ``b._replay_data``.
+    2. ``|detailschange|`` / ``|-formechange|`` call ``_update_from_pokedex(..., store_species=False)``,
+       leaving opponent Mega Pokemon stuck on base species IDs and stale base-form stats.
+    3. ``|-mega|p1a: Mon|BaseSpecies|MegaStone`` passes ``parts[3]`` (base species) instead of ``parts[4]``
+       (Mega Stone) to ``mon.mega_evolve()``, corrupting Mega-X/Y/Z forms (e.g. Garchomp-Mega-Z -> Garchomp-Mega).
+    """
+    if len(parts) < 2:
+        return False
+    tag = parts[1]
+    pokedex = GenData.from_gen(b.gen).pokedex
+
+    if tag == "showteam":
+        if ots_mode and len(parts) >= 4:
+            _apply_showteam_packed(b, parts[2], "|".join(parts[3:]))
+        return True
+
+    if tag == "win":
+        b._replay_data.append(parts)
+        winner = parts[2].strip() if len(parts) > 2 else ""
+        if not b.finished:
+            b.won_by(winner)
+        return True
+
+    if tag == "tie":
+        b._replay_data.append(parts)
+        if not b.finished:
+            b.tied()
+        return True
+
+    if tag == "-mega":
+        b._replay_data.append(parts)
+        ident = parts[2] if len(parts) > 2 else ""
+        base_sp = parts[3] if len(parts) > 3 else ""
+        stone = parts[4] if len(parts) > 4 else ""
+        my_role = b.player_role or "p1"
+        is_own = ident.startswith(my_role)
+        if is_own:
+            b._used_mega_evolve = True
+        else:
+            b._opponent_used_mega_evolve = True
+        if ident:
+            mon = b.get_pokemon(ident)
+            # Prefer exact Mega species already set by the preceding |detailschange| line;
+            # otherwise resolve canonically from (base_species, mega_stone).
+            if is_mega_species(mon.species):
+                target_mega = _norm_id(mon.species)
+            else:
+                target_mega = (
+                    get_mega_target_species(base_sp, stone)
+                    or get_mega_target_species(mon.species, stone)
+                )
+            mon.temporary_ability = None
+            if target_mega and target_mega in pokedex:
+                mon._update_from_pokedex(target_mega, store_species=True)
+            if stone:
+                mon._item = _norm_id(stone)
+            if not is_own:
+                mon._stats = {}
+        _sync_mega_flags(b)
+        return True
+
+    if tag in ("detailschange", "-formechange"):
+        b.parse_message(parts)
+        if len(parts) >= 4:
+            ident = parts[2]
+            sp_raw = parts[3].split(",")[0].strip()
+            sid = _norm_id(sp_raw)
+            my_role = b.player_role or "p1"
+            is_own = ident.startswith(my_role)
+            if sid in pokedex:
+                mon = b.get_pokemon(ident)
+                mon._update_from_pokedex(sid, store_species=True)
+                if not is_own:
+                    mon._stats = {}
+            if is_mega_species(sid):
+                if is_own:
+                    b._used_mega_evolve = True
+                else:
+                    b._opponent_used_mega_evolve = True
+        _sync_mega_flags(b)
+        return True
+
+    if tag in ("switch", "drag"):
+        b.parse_message(parts)
+        if len(parts) >= 4:
+            ident = parts[2]
+            sp_raw = parts[3].split(",")[0].strip()
+            sid = _norm_id(sp_raw)
+            my_role = b.player_role or "p1"
+            is_own = ident.startswith(my_role)
+            if is_mega_species(sid):
+                if is_own:
+                    b._used_mega_evolve = True
+                else:
+                    b._opponent_used_mega_evolve = True
+            if not is_own:
+                mon = b.get_pokemon(ident)
+                if not getattr(mon, "_nature", None) and not any(getattr(mon, "_evs", None) or []):
+                    mon._stats = {}
+        _sync_mega_flags(b)
+        return True
+
+    b.parse_message(parts)
+    return True
 
 
 def _build_double_battle(
@@ -125,8 +266,7 @@ def _build_double_battle(
                     pass
                 applied_init_req = True
         try:
-            # poke-env's parse_message ALREADY appends `parts` into `b._replay_data`!
-            b.parse_message(parts)
+            apply_showdown_protocol_line(b, parts, ots_mode=ots_mode)
         except Exception:
             continue
         if tag == "teampreview":
@@ -156,6 +296,7 @@ def _build_double_battle(
         for idx_1 in tp_picks:
             if 1 <= idx_1 <= len(team_list):
                 team_list[idx_1 - 1]._selected_in_teampreview = True
+    _sync_mega_flags(b)
     return b
 
 
@@ -170,14 +311,8 @@ def _feed_lines_into_battle(
         if not ln:
             continue
         parts = ln.split("|")
-        tag = parts[1] if len(parts) > 1 else ""
-        if tag == "showteam":
-            if ots_mode and len(parts) >= 4:
-                _apply_showteam_packed(b, parts[2], "|".join(parts[3:]))
-            continue
         try:
-            # poke-env's parse_message ALREADY appends `parts` into `b._replay_data`!
-            b.parse_message(parts)
+            apply_showdown_protocol_line(b, parts, ots_mode=ots_mode)
         except Exception:
             continue
     if request is not None:
@@ -185,6 +320,7 @@ def _feed_lines_into_battle(
             b.parse_request(request, strict_battle_tracking=False)
         except Exception:
             pass
+    _sync_mega_flags(b)
 
 
 def _action_to_showdown_choice(action: np.ndarray, battle: DoubleBattle) -> str:
@@ -389,10 +525,11 @@ class ShowdownSimBridge:
         if self._ended or self.battle1.finished:
             return []
 
-        # VGC 6-pick-4 Team Preview (2 interactive picks of 2 mons each)
+        # VGC 6-pick-4 (or 6v6 Doubles OU lead-order) Team Preview (2 interactive picks of 2 mons each)
         if self.battle1.teampreview:
             p1_choice: Optional[str] = None
             p2_choice: Optional[str] = None
+            brought_size = get_format_brought_size(self.battle1)
 
             if p1_action is not None and len(self._p1_tp_picks) < 4:
                 a0, a1 = int(p1_action[0]), int(p1_action[1])
@@ -401,9 +538,15 @@ class ShowdownSimBridge:
                     if 1 <= idx_1 <= len(team_list) and idx_1 not in self._p1_tp_picks:
                         self._p1_tp_picks.append(idx_1)
                         team_list[idx_1 - 1]._selected_in_teampreview = True
-                if len(self._p1_tp_picks) >= 4:
-                    self._p1_all_selected_tp = list(self._p1_tp_picks[:4])
-                    p1_choice = "team " + "".join(str(x) for x in self._p1_tp_picks[:4])
+                if len(self._p1_tp_picks) >= min(4, len(team_list)):
+                    full_picks = list(self._p1_tp_picks[:4])
+                    if brought_size > len(full_picks):
+                        for extra_i in range(1, len(team_list) + 1):
+                            if extra_i not in full_picks and len(full_picks) < brought_size:
+                                full_picks.append(extra_i)
+                                team_list[extra_i - 1]._selected_in_teampreview = True
+                    self._p1_all_selected_tp = full_picks
+                    p1_choice = "team " + "".join(str(x) for x in full_picks)
 
             if p2_action is not None and len(self._p2_tp_picks) < 4:
                 b0, b1 = int(p2_action[0]), int(p2_action[1])
@@ -412,8 +555,14 @@ class ShowdownSimBridge:
                     if 1 <= idx_1 <= len(t2_list) and idx_1 not in self._p2_tp_picks:
                         self._p2_tp_picks.append(idx_1)
                         t2_list[idx_1 - 1]._selected_in_teampreview = True
-                if len(self._p2_tp_picks) >= 4:
-                    p2_choice = "team " + "".join(str(x) for x in self._p2_tp_picks[:4])
+                if len(self._p2_tp_picks) >= min(4, len(t2_list)):
+                    full_p2 = list(self._p2_tp_picks[:4])
+                    if brought_size > len(full_p2):
+                        for extra_i in range(1, len(t2_list) + 1):
+                            if extra_i not in full_p2 and len(full_p2) < brought_size:
+                                full_p2.append(extra_i)
+                                t2_list[extra_i - 1]._selected_in_teampreview = True
+                    p2_choice = "team " + "".join(str(x) for x in full_p2)
 
             # Only send to Showdown once at least one side finishes all 4 picks
             if not p1_choice and not p2_choice:
@@ -455,6 +604,17 @@ class ShowdownSimBridge:
 
         _feed_lines_into_battle(self.battle1, list(resp.get("p1_lines") or []), resp.get("p1_request"), ots_mode=self.ots_mode)
         _feed_lines_into_battle(self.battle2, list(resp.get("p2_lines") or []), resp.get("p2_request"), ots_mode=self.ots_mode)
+
+        # Guarantee terminal state sync even if Showdown ended via |end| without explicit |win|/|tie| line
+        if self._ended:
+            winner = str(resp.get("winner") or "").strip()
+            for b_obj in (self.battle1, self.battle2):
+                if not b_obj.finished:
+                    if winner:
+                        b_obj.won_by(winner)
+                    else:
+                        b_obj.tied()
+
         # Preserve P1 teampreview brought markers cleanly across turns
         if self._p1_all_selected_tp:
             team_list = list(self.battle1.team.values())

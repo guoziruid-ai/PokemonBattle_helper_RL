@@ -55,8 +55,12 @@ from vgc_rl.vgc_mechanics import (
     VGC_BROUGHT_TEAM_SIZE,
     get_defensive_types,
     get_effective_tera_type,
+    get_format_brought_size,
     get_merged_opponent_roster,
     get_revealed_opponent_mons,
+    has_team_mega_evolved,
+    is_champions_format,
+    is_mega_species,
     is_opponent_mon_revealed,
 )
 
@@ -143,12 +147,15 @@ def _snapshot_pokemon(
         moves=moves_en,
         moves_zh=moves_zh,
         revealed=revealed,
+        is_mega=is_mega_species(mon.species),
     )
 
 
 def snapshot_battle(battle: DoubleBattle, *, ots_mode: Optional[bool] = None) -> BoardSnapshot:
     my_active_raw = list(battle.active_pokemon)
     opp_active_raw = list(battle.opponent_active_pokemon)
+    brought_size = get_format_brought_size(battle)
+    is_champ = is_champions_format(getattr(battle, "format", None))
 
     my_team_snaps = [_snapshot_pokemon(m, my_active_raw, battle, is_own=True, ots_mode=ots_mode) for m in list(battle.team.values())[:6]]
 
@@ -160,27 +167,30 @@ def snapshot_battle(battle: DoubleBattle, *, ots_mode: Optional[bool] = None) ->
     opp_active_snaps = [_snapshot_pokemon(m, opp_active_raw, battle, is_own=False, ots_mode=ots_mode) if m is not None else None for m in opp_active_raw]
 
     if battle.teampreview:
-        my_alive = VGC_BROUGHT_TEAM_SIZE
-        opp_alive = VGC_BROUGHT_TEAM_SIZE
-        my_hp = float(VGC_BROUGHT_TEAM_SIZE)
-        opp_hp = float(VGC_BROUGHT_TEAM_SIZE)
+        my_alive = brought_size
+        opp_alive = brought_size
+        my_hp = float(brought_size)
+        opp_hp = float(brought_size)
     else:
         my_brought = [m for m in my_team_snaps if m.selected_in_teampreview]
-        if len(my_brought) < VGC_BROUGHT_TEAM_SIZE:
-            my_brought = my_team_snaps[:VGC_BROUGHT_TEAM_SIZE]
-        my_alive = sum(1 for m in my_brought[:VGC_BROUGHT_TEAM_SIZE] if not m.fainted)
+        if len(my_brought) < brought_size:
+            my_brought = my_team_snaps[:brought_size]
+        my_alive = sum(1 for m in my_brought[:brought_size] if not m.fainted)
 
-        # Strictly track ONLY opponent Pokemon that have actually entered the battlefield (<=4 in VGC)
+        # Strictly track ONLY opponent Pokemon that have actually entered the battlefield (<= brought_size)
         opp_revealed_mons = get_revealed_opponent_mons(battle)
         opp_fainted = sum(1 for m in opp_revealed_mons if m.fainted)
-        opp_alive = max(0, VGC_BROUGHT_TEAM_SIZE - opp_fainted)
+        opp_alive = max(0, brought_size - opp_fainted)
 
-        my_hp = sum(m.hp_fraction for m in my_brought[:VGC_BROUGHT_TEAM_SIZE])
-        opp_unrevealed = max(0, VGC_BROUGHT_TEAM_SIZE - len(opp_revealed_mons))
+        my_hp = sum(m.hp_fraction for m in my_brought[:brought_size])
+        opp_unrevealed = max(0, brought_size - len(opp_revealed_mons))
         opp_hp = (
             sum(0.0 if m.fainted else float(np.clip(m.current_hp_fraction, 0.0, 1.0)) for m in opp_revealed_mons)
             + float(opp_unrevealed)
         )
+
+    my_used_mega = bool(getattr(battle, "used_mega_evolve", False)) or has_team_mega_evolved(battle.team.values())
+    opp_used_mega = bool(getattr(battle, "opponent_used_mega_evolve", False)) or has_team_mega_evolved(battle.opponent_team.values())
 
     return BoardSnapshot(
         turn=int(battle.turn),
@@ -199,6 +209,9 @@ def snapshot_battle(battle: DoubleBattle, *, ots_mode: Optional[bool] = None) ->
         opp_side_conditions_zh=[tr_side_condition(s.name, "zh") for s in battle.opponent_side_conditions.keys()],
         my_used_tera=bool(battle.used_tera),
         opp_used_tera=bool(battle.opponent_used_tera),
+        my_used_mega=my_used_mega,
+        opp_used_mega=opp_used_mega,
+        gimmick_mode="mega" if is_champ else "tera",
         my_alive_count=my_alive,
         opp_alive_estimate=opp_alive,
         my_total_hp=float(my_hp),
@@ -231,6 +244,9 @@ def _diff_board_events(before: BoardSnapshot, after: BoardSnapshot) -> tuple[lis
             continue
         nm_zh = am.species_zh or am.species
         nm_en = am.species
+        if not bm.is_mega and am.is_mega:
+            ev_zh.append(f"己方 {nm_zh} 触发超级进化")
+            ev_en.append(f"Ally {nm_en} Mega Evolved")
         if not bm.is_terastallized and am.is_terastallized:
             ev_zh.append(f"己方 {nm_zh} 触发太晶化 ({am.tera_type_zh or am.tera_type or '太晶'})")
             ev_en.append(f"Ally {nm_en} Terastallized ({am.tera_type or 'Tera'})")
@@ -253,6 +269,9 @@ def _diff_board_events(before: BoardSnapshot, after: BoardSnapshot) -> tuple[lis
         if not bm.revealed and am.revealed:
             ev_zh.append(f"对手派上 {nm_zh} (当前血量 {int(am.hp_fraction*100)}%)")
             ev_en.append(f"Opp sent out {nm_en} ({int(am.hp_fraction*100)}% HP)")
+        if not bm.is_mega and am.is_mega:
+            ev_zh.append(f"对手 {nm_zh} 触发超级进化")
+            ev_en.append(f"Opp {nm_en} Mega Evolved")
         if not bm.is_terastallized and am.is_terastallized:
             ev_zh.append(f"对手 {nm_zh} 触发太晶化 ({am.tera_type_zh or am.tera_type or '太晶'})")
             ev_en.append(f"Opp {nm_en} Terastallized ({am.tera_type or 'Tera'})")

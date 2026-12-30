@@ -41,7 +41,7 @@ from vgc_rl.live.interactive_session import InteractiveBattleManager
 from vgc_rl.live.scenario import build_battle_from_scenario, list_scenario_presets
 from vgc_rl.live.team_builder import TeamBuilderService, compute_lv50_stats
 from vgc_rl.meta.evaluator import MetaTournamentEvaluator
-from vgc_rl.meta.nash import evaluate_candidate_against_meta
+from vgc_rl.meta.nash import evaluate_candidate_against_meta, evaluate_candidate_holdout
 from vgc_rl.server import LocalShowdownServer, is_port_open, make_server_configuration
 from vgc_rl.teams import FixedTeamBuilder, TeamEntry, TeamPool, paste_to_packed
 from vgc_rl.vgc_mechanics import is_champions_format
@@ -172,6 +172,8 @@ class ScenarioAnalyzeRequest(BaseModel):
     opp_lightscreen_turns: int = Field(default=4, ge=0, le=8)
     my_used_tera: bool = False
     opp_used_tera: bool = False
+    my_used_mega: bool = False
+    opp_used_mega: bool = False
     lookahead_depth: int = Field(default=2, ge=1, le=3)
     risk_mode: Literal["auto", "protect_lead", "balanced", "comeback"] = "auto"
     lang: LangMode = "bilingual"
@@ -1061,7 +1063,7 @@ def create_app(
         cand_eval = None
         if req.candidate_team_id and req.candidate_team_id in [e.team_id for e in entries]:
             c_idx = [e.team_id for e in entries].index(req.candidate_team_id)
-            ce = evaluate_candidate_against_meta(team_names[c_idx], mat[c_idx], meta_res)
+            ce = evaluate_candidate_holdout(c_idx, [e.team_id for e in entries], mat)
             cand_eval = {
                 "team_id": req.candidate_team_id,
                 "team_name": team_names[c_idx],
@@ -1069,6 +1071,7 @@ def create_app(
                 "worst_matchup_winrate": round(float(ce.worst_matchup[1]), 4),
                 "worst_matchup_team": str(ce.worst_matchup[0]),
                 "is_meta_breaker": bool(ce.is_meta_breaker),
+                "holdout_mode": len(entries) >= 3,
             }
 
         display_map = {e.team_id: e.display_name for e in entries}
@@ -1093,6 +1096,8 @@ def create_app(
                     "team_b": s.team_b,
                     "wins_a": s.wins_a,
                     "games": s.games,
+                    "ci_low": round(s.wilson_ci_95[0], 4),
+                    "ci_high": round(s.wilson_ci_95[1], 4),
                     "top_leads_a": s.top_leads_a,
                 }
                 for s in matchup_stats

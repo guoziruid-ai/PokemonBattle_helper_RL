@@ -33,6 +33,7 @@ from vgc_rl.env.action_space import (
 )
 from vgc_rl.env.observation import VGCStateEncoder
 from vgc_rl.i18n import tr_species
+from vgc_rl.live.sim_bridge import _sync_mega_flags, apply_showdown_protocol_line
 
 logger = logging.getLogger("vgc_rl.live")
 
@@ -65,7 +66,10 @@ class LiveBattleAdvisor:
     def _get_or_update_hidden(
         self, battle: DoubleBattle, obs_t: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tag = getattr(battle, "battle_tag", None) or f"live_{id(battle)}"
+        base_tag = getattr(battle, "battle_tag", None) or f"live_{id(battle)}"
+        role = getattr(battle, "player_role", None) or "p1"
+        # Key by (battle_tag, player_role) so P1 and P2 in the same local match never clobber each other!
+        tag = f"{base_tag}::{role}"
         turn_key = -1 if battle.teampreview else int(battle.turn)
         cached = self._battle_hidden.get(tag)
         if cached is None or turn_key < cached[0]:
@@ -74,7 +78,7 @@ class LiveBattleAdvisor:
             h_in = cached[1]
         ctx, h_next, opp_logits = self.policy.encode_with_belief(obs_t, hidden=h_in)
         if cached is None or turn_key != cached[0]:
-            if len(self._battle_hidden) >= 64:
+            if len(self._battle_hidden) >= 128:
                 self._battle_hidden.pop(next(iter(self._battle_hidden)), None)
             self._battle_hidden[tag] = (turn_key, h_next.detach())
         return ctx, h_next, opp_logits
@@ -472,47 +476,17 @@ class LiveProtocolRoomTracker:
                         if side_id in ("p1", "p2"):
                             battle._player_role = side_id
                         battle.parse_request(req_json, strict_battle_tracking=False)
+                        _sync_mega_flags(battle)
                         parsed_count += 1
-                elif msg_type == "showteam":
-                    role = parts[2]
-                    packed = "|".join(parts[3:])
-                    tb_team = Teambuilder.parse_packed_team(packed)
-                    preview_list = (
-                        battle.teampreview_team
-                        if role == battle.player_role
-                        else battle.teampreview_opponent_team
-                    )
-                    for tb_mon in tb_team:
-                        ident_name = tb_mon.nickname or tb_mon.species or ""
-                        if not ident_name:
-                            continue
-                        matched_details = None
-                        for pm in preview_list:
-                            if pm.identifies_as(ident_name):
-                                matched_details = pm._last_details
-                                break
-                        mon = battle.get_pokemon(
-                            f"{role}: {ident_name}",
-                            details=matched_details or f"{tb_mon.species or ident_name}, L50",
-                        )
-                        mon._update_from_teambuilder(tb_mon)
-                    parsed_count += 1
-                elif msg_type == "win":
-                    winner = parts[2] if len(parts) > 2 else ""
-                    battle.won_by(winner)
-                    parsed_count += 1
-                elif msg_type == "tie":
-                    battle.tied()
-                    parsed_count += 1
                 else:
-                    battle.parse_message(parts)
-                    parsed_count += 1
+                    if apply_showdown_protocol_line(battle, parts, ots_mode=True):
+                        parsed_count += 1
             except Exception as exc:
                 logger.debug("Skipped live protocol line '%s': %s", line[:80], exc)
 
-            self.event_logs[room_id].append(line[:180])
-            if len(self.event_logs[room_id]) > 200:
-                self.event_logs[room_id] = self.event_logs[room_id][-200:]
+            self.event_logs[room_id].append(line[:220])
+            if len(self.event_logs[room_id]) > 2000:
+                self.event_logs[room_id] = self.event_logs[room_id][-2000:]
 
         # Ensure battle_role defaults safely if player hasn't received request yet
         if battle.player_role is None:

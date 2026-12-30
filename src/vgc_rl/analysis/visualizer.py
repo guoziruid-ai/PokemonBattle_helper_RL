@@ -564,8 +564,16 @@ def _render_overview_page(doc: BattleAnalysisDocument, lang: LangMode) -> plt.Fi
 
     ax_curve.set_ylim(-5, 108)
     ax_curve.set_ylabel(_t("模型估算胜率 (%)", "Estimated Win Prob (%)", lang), fontsize=10, fontweight="bold", color=BLUE_PRIMARY)
-    ax_curve.set_xticks(steps)
-    ax_curve.set_xticklabels(x_labels, fontsize=8.5, rotation=20 if len(steps) > 14 else 0)
+    if len(steps) > 16:
+        tick_step = max(1, int(np.ceil(len(steps) / 16.0)))
+        tick_idx = list(range(0, len(steps), tick_step))
+        if (len(steps) - 1) not in tick_idx:
+            tick_idx.append(len(steps) - 1)
+        ax_curve.set_xticks([steps[i] for i in tick_idx])
+        ax_curve.set_xticklabels([x_labels[i] for i in tick_idx], fontsize=8.0, rotation=28)
+    else:
+        ax_curve.set_xticks(steps)
+        ax_curve.set_xticklabels(x_labels, fontsize=8.5, rotation=20 if len(steps) > 12 else 0)
     ax_curve.grid(axis="y", linestyle=":", alpha=0.5)
     ax_curve.set_title(
         _t("全场胜率评估轨迹、总血量差与决策质量节点分布", "Win Probability Trajectory, HP Advantage & Decision Quality", lang),

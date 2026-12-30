@@ -34,15 +34,26 @@ from poke_env.data import GenData
 
 from vgc_rl.i18n import tr_move, tr_species
 from vgc_rl.vgc_mechanics import (
+    FLINCH_SECONDARY_PROBS,
     PROTECT_MOVES,
     REDIRECTION_MOVES,
+    SLICING_MOVES,
     SPEED_CONTROL_MOVES,
     SPREAD_TARGETS,
+    STATUS_SECONDARY_PROBS,
+    TYPE_BOOST_ITEMS,
     VGC_BROUGHT_TEAM_SIZE,
     boost_multiplier,
+    compute_champions_sp_stat,
     compute_stab_multiplier,
     compute_type_multiplier,
     estimate_lv50_stat,
+    get_format_brought_size,
+    get_mega_forme_info,
+    has_team_mega_evolved,
+    is_champions_format,
+    is_mega_species,
+    is_mega_stone,
     get_effective_tera_type,
     get_merged_opponent_roster,
     get_move_effective_priority,
@@ -328,6 +339,7 @@ class _SimMon:
     protect_counter: int
     first_turn: bool
     is_own: bool
+    is_mega: bool = False
 
     def clone(self) -> "_SimMon":
         return _SimMon(
@@ -335,7 +347,7 @@ class _SimMon:
             base_species=self.base_species,
             hp=self.hp,
             fainted=self.fainted,
-            stats=self.stats,
+            stats=dict(self.stats),
             boosts=dict(self.boosts),
             base_types=self.base_types,
             tera_type=self.tera_type,
@@ -347,6 +359,7 @@ class _SimMon:
             protect_counter=self.protect_counter,
             first_turn=self.first_turn,
             is_own=self.is_own,
+            is_mega=self.is_mega,
         )
 
     def defensive_types(self) -> tuple[PokemonType, Optional[PokemonType]]:
@@ -376,6 +389,10 @@ class _SimState:
     opp_lightscreen_turns: int
     my_fainted_total: int
     opp_fainted_total: int
+    my_used_mega: bool = False
+    opp_used_mega: bool = False
+    is_champions: bool = False
+    brought_size: int = VGC_BROUGHT_TEAM_SIZE
 
     def clone(self) -> "_SimState":
         return _SimState(
@@ -398,6 +415,10 @@ class _SimState:
             opp_lightscreen_turns=self.opp_lightscreen_turns,
             my_fainted_total=self.my_fainted_total,
             opp_fainted_total=self.opp_fainted_total,
+            my_used_mega=self.my_used_mega,
+            opp_used_mega=self.opp_used_mega,
+            is_champions=self.is_champions,
+            brought_size=self.brought_size,
         )
 
 
@@ -408,6 +429,7 @@ class _SimSlotAction:
     target_slot: Optional[int] = None  # 0/1 or -1 for spread
     target_is_ally: bool = False
     tera: bool = False
+    mega: bool = False
     switch_bench_idx: Optional[int] = None
     label_zh: str = "跳过"
     label_en: str = "Pass"
@@ -437,14 +459,20 @@ def _build_sim_mon(mon: Pokemon, battle: DoubleBattle, *, is_own: bool) -> _SimM
     stats_out: dict[str, float] = {}
     raw_stats = mon.stats or {}
     base_stats = mon.base_stats or {}
+    is_champ = is_champions_format(getattr(battle, "format", None))
     for sk in ("hp", "atk", "def", "spa", "spd", "spe"):
         if is_own and raw_stats.get(sk):
             stats_out[sk] = float(raw_stats[sk])
         elif sk == "hp" and is_own and mon.max_hp:
             stats_out[sk] = float(mon.max_hp)
         else:
-            ev = 180 if sk in {"atk", "spa", "spe"} else 120
-            stats_out[sk] = estimate_lv50_stat(int(base_stats.get(sk, 90)), is_hp=(sk == "hp"), ev_invest=ev)
+            bval = int(base_stats.get(sk, 90))
+            if is_champ:
+                sp = 24 if sk in {"atk", "spa", "spe"} else 16
+                stats_out[sk] = float(compute_champions_sp_stat(bval, sp, is_hp=(sk == "hp")))
+            else:
+                ev = 180 if sk in {"atk", "spa", "spe"} else 120
+                stats_out[sk] = estimate_lv50_stat(bval, is_hp=(sk == "hp"), ev_invest=ev)
 
     base_types_list = list(mon.base_types or [])
     if len(base_types_list) >= 2:
@@ -474,10 +502,13 @@ def _build_sim_mon(mon: Pokemon, battle: DoubleBattle, *, is_own: bool) -> _SimM
         protect_counter=int(getattr(mon, "protect_counter", 0) or 0),
         first_turn=bool(getattr(mon, "first_turn", False)),
         is_own=is_own,
+        is_mega=is_mega_species(mon.species),
     )
 
 
 def build_sim_state_from_battle(battle: DoubleBattle) -> _SimState:
+    brought_size = get_format_brought_size(battle)
+    is_champ = is_champions_format(getattr(battle, "format", None))
     my_active_raw = list(battle.active_pokemon)
     opp_active_raw = list(battle.opponent_active_pokemon)
     my_active_bases = {(m.base_species or m.species).lower() for m in my_active_raw if m is not None}
@@ -486,21 +517,21 @@ def build_sim_state_from_battle(battle: DoubleBattle) -> _SimState:
     my_active = [_build_sim_mon(m, battle, is_own=True) if m is not None else None for m in my_active_raw]
     opp_active = [_build_sim_mon(m, battle, is_own=False) if m is not None else None for m in opp_active_raw]
 
-    # Own bench: strictly from brought 4 (or first 4 if teampreview flags missing)
+    # Own bench: strictly from brought roster (4 in VGC, 6 in Doubles OU)
     own_brought = [m for m in battle.team.values() if m.selected_in_teampreview]
-    if len(own_brought) < VGC_BROUGHT_TEAM_SIZE:
-        own_brought = list(battle.team.values())[:VGC_BROUGHT_TEAM_SIZE]
+    if len(own_brought) < brought_size:
+        own_brought = list(battle.team.values())[:brought_size]
     my_bench = [
         _build_sim_mon(m, battle, is_own=True)
-        for m in own_brought[:VGC_BROUGHT_TEAM_SIZE]
+        for m in own_brought[:brought_size]
         if not m.fainted and (m.base_species or m.species).lower() not in my_active_bases
     ]
-    my_fainted_total = sum(1 for m in own_brought[:VGC_BROUGHT_TEAM_SIZE] if m.fainted)
+    my_fainted_total = sum(1 for m in own_brought[:brought_size] if m.fainted)
 
-    # Opponent bench: revealed alive back mons + highest-priority unrevealed roster mons up to 4 total
+    # Opponent bench: revealed alive back mons + highest-priority unrevealed roster mons up to brought_size
     opp_revealed = get_revealed_opponent_mons(battle)
     opp_fainted_total = sum(1 for m in opp_revealed if m.fainted)
-    opp_alive_need = max(0, VGC_BROUGHT_TEAM_SIZE - opp_fainted_total - sum(1 for m in opp_active if m is not None and not m.fainted))
+    opp_alive_need = max(0, brought_size - opp_fainted_total - sum(1 for m in opp_active if m is not None and not m.fainted))
     opp_bench: list[_SimMon] = []
     seen_bench: set[str] = set(opp_active_bases)
     for m in opp_revealed:
@@ -540,14 +571,16 @@ def build_sim_state_from_battle(battle: DoubleBattle) -> _SimState:
     sc = battle.side_conditions
     osc = battle.opponent_side_conditions
     timers = getattr(battle, "_scenario_timers", None) or {}
+    my_used_mega = (not is_champ) or bool(getattr(battle, "used_mega_evolve", False)) or has_team_mega_evolved(battle.team.values())
+    opp_used_mega = (not is_champ) or bool(getattr(battle, "opponent_used_mega_evolve", False)) or has_team_mega_evolved(battle.opponent_team.values())
 
     return _SimState(
         my_active=my_active,
         opp_active=opp_active,
         my_bench=my_bench,
         opp_bench=opp_bench,
-        my_used_tera=bool(battle.used_tera),
-        opp_used_tera=bool(battle.opponent_used_tera),
+        my_used_tera=is_champ or bool(battle.used_tera),
+        opp_used_tera=is_champ or bool(battle.opponent_used_tera),
         weather=weather,
         weather_turns=int(timers.get("weather_turns", 3 if weather else 0)) if weather else 0,
         terrain=terrain,
@@ -561,6 +594,10 @@ def build_sim_state_from_battle(battle: DoubleBattle) -> _SimState:
         opp_lightscreen_turns=int(timers.get("opp_lightscreen_turns", 3)) if (SideCondition.LIGHT_SCREEN in osc or SideCondition.AURORA_VEIL in osc) else 0,
         my_fainted_total=my_fainted_total,
         opp_fainted_total=opp_fainted_total,
+        my_used_mega=my_used_mega,
+        opp_used_mega=opp_used_mega,
+        is_champions=is_champ,
+        brought_size=brought_size,
     )
 
 
@@ -611,7 +648,7 @@ class MultiStepMinimaxPlanner:
         prio = self._move_priority(mv, atk, st)
         if prio > 0:
             target_side = st.opp_active if atk.is_own else st.my_active
-            if st.terrain == "psychic" and PokemonType.FLYING not in dfn.defensive_types() and dfn.ability != "levitate":
+            if st.terrain == "psychic" and PokemonType.FLYING not in dfn.defensive_types() and dfn.ability not in {"levitate", "eelevate"}:
                 return 0.0
             if any(m is not None and not m.fainted and m.ability in {"armortail", "queenlymajesty", "dazzling"} for m in target_side):
                 return 0.0
@@ -620,23 +657,32 @@ class MultiStepMinimaxPlanner:
         if mid == "fakeout" and not atk.first_turn:
             return 0.0
 
+        # Pokémon Champions Dragonize: Normal moves -> Dragon with 1.2x power
+        eff_move_type = mv.type
+        dragonize_mult = 1.0
+        if atk.ability == "dragonize" and mv.type == PokemonType.NORMAL:
+            eff_move_type = PokemonType.DRAGON
+            dragonize_mult = 1.2
+
         # Type effectiveness
         t1, t2 = dfn.defensive_types()
-        if mv.type is None:
+        if eff_move_type is None:
             eff = 1.0
         elif mid == "terastarstorm" and atk.is_tera and atk.tera_type == PokemonType.STELLAR:
             eff = 2.0 if dfn.is_tera else 1.0
-        elif mv.type == PokemonType.GROUND and dfn.ability in {"levitate", "eartheater"}:
+        elif eff_move_type == PokemonType.GROUND and dfn.ability in {"levitate", "eelevate", "eartheater"}:
             return 0.0
-        elif mv.type == PokemonType.WATER and dfn.ability in {"waterabsorb", "stormdrain", "dryskin"}:
+        elif eff_move_type == PokemonType.WATER and dfn.ability in {"waterabsorb", "stormdrain", "dryskin"}:
             return 0.0
-        elif mv.type == PokemonType.FIRE and dfn.ability in {"flashfire", "wellbakedbody"}:
+        elif eff_move_type == PokemonType.FIRE and dfn.ability in {"flashfire", "wellbakedbody"}:
             return 0.0
-        elif mv.type == PokemonType.ELECTRIC and dfn.ability in {"lightningrod", "voltabsorb", "motordrive"}:
+        elif eff_move_type == PokemonType.ELECTRIC and dfn.ability in {"lightningrod", "voltabsorb", "motordrive"}:
+            return 0.0
+        elif eff_move_type == PokemonType.GRASS and dfn.ability == "sapsipper":
             return 0.0
         else:
             try:
-                eff = float(mv.type.damage_multiplier(t1, t2, type_chart=self.type_chart))
+                eff = float(eff_move_type.damage_multiplier(t1, t2, type_chart=self.type_chart))
             except Exception:
                 eff = 1.0
         if eff <= 0.0:
@@ -651,6 +697,15 @@ class MultiStepMinimaxPlanner:
             bp = 40.0
         elif mid == "terastarstorm" and atk.is_tera and atk.tera_type == PokemonType.STELLAR:
             bp = 120.0
+        elif mid == "facade" and atk.status is not None:
+            bp = 140.0
+
+        if atk.ability == "technician" and bp <= 60.0 and mid not in {"surgingstrikes", "wickedblow"}:
+            bp *= 1.5
+        if atk.ability == "sharpness" and mid in SLICING_MOVES:
+            bp *= 1.5
+        if atk.ability == "sheerforce" and (mid in FLINCH_SECONDARY_PROBS or mid in STATUS_SECONDARY_PROBS or bool(getattr(mv, "secondary", None))):
+            bp *= 1.3
 
         if mid == "foulplay":
             a_stat = dfn.stats["atk"] * boost_multiplier(dfn.boosts.get("atk", 0))
@@ -665,7 +720,21 @@ class MultiStepMinimaxPlanner:
             a_stat = atk.stats["spa"] * boost_multiplier(atk.boosts.get("spa", 0))
             d_stat = dfn.stats["spd"] * boost_multiplier(dfn.boosts.get("spd", 0))
 
-        # Key VGC items & abilities
+        # Ruin quartet auras
+        ruins = {
+            m.ability for m in (st.my_active + st.opp_active)
+            if m is not None and not m.fainted and m.ability in {"beadsofruin", "swordofruin", "tabletsofruin", "vesselofruin"}
+        }
+        if "beadsofruin" in ruins and mv.category == MoveCategory.SPECIAL and dfn.ability != "beadsofruin":
+            d_stat *= 0.75
+        if "swordofruin" in ruins and mv.category == MoveCategory.PHYSICAL and dfn.ability != "swordofruin":
+            d_stat *= 0.75
+        if "tabletsofruin" in ruins and mv.category == MoveCategory.PHYSICAL and atk.ability != "tabletsofruin":
+            a_stat *= 0.75
+        if "vesselofruin" in ruins and mv.category == MoveCategory.SPECIAL and atk.ability != "vesselofruin":
+            a_stat *= 0.75
+
+        # Key VGC & Champions items/abilities/weather defense boosts
         if atk.item == "choicespecs" and mv.category == MoveCategory.SPECIAL:
             a_stat *= 1.5
         elif atk.item == "choiceband" and mv.category == MoveCategory.PHYSICAL:
@@ -676,52 +745,69 @@ class MultiStepMinimaxPlanner:
             a_stat *= 1.333
         if atk.ability == "orichalcumpulse" and mv.category == MoveCategory.PHYSICAL and st.weather == "sun":
             a_stat *= 1.333
+        if atk.ability == "firemane" and eff_move_type == PokemonType.FIRE:
+            a_stat *= 1.5
+        if atk.ability in {"hugepower", "purepower"} and mv.category == MoveCategory.PHYSICAL:
+            a_stat *= 2.0
+        if atk.ability == "guts" and mv.category == MoveCategory.PHYSICAL and atk.status is not None:
+            a_stat *= 1.5
+        if mv.category == MoveCategory.SPECIAL and st.weather == "sand" and PokemonType.ROCK in (t1, t2):
+            d_stat *= 1.5
+        if mv.category == MoveCategory.PHYSICAL and st.weather == "snow" and PokemonType.ICE in (t1, t2):
+            d_stat *= 1.5
 
         raw = (((22.0 * bp * (a_stat / max(d_stat, 1.0))) / 50.0) + 2.0) * 0.925
 
-        # STAB
+        # STAB (with Adaptability)
         orig = [t for t in atk.base_types if t is not None]
+        is_adapt = atk.ability == "adaptability"
         if atk.is_tera and atk.tera_type is not None:
             if atk.tera_type == PokemonType.STELLAR:
-                stab = 2.0 if mv.type in orig else 1.2
-            elif mv.type == atk.tera_type:
-                stab = 2.0 if mv.type in orig else 1.5
+                stab = 2.0 if eff_move_type in orig else 1.2
+            elif eff_move_type == atk.tera_type:
+                stab = (2.25 if is_adapt else 2.0) if eff_move_type in orig else (2.0 if is_adapt else 1.5)
             else:
-                stab = 1.5 if mv.type in orig else 1.0
+                stab = 1.5 if eff_move_type in orig else 1.0
         else:
-            stab = 1.5 if mv.type in orig else 1.0
+            stab = (2.0 if is_adapt else 1.5) if eff_move_type in orig else 1.0
 
         is_spread = (mv.target in SPREAD_TARGETS) or (mid == "terastarstorm" and atk.is_tera and atk.tera_type == PokemonType.STELLAR)
         spread = 0.75 if (spread_alive >= 2 and is_spread) else 1.0
 
         w_mult = 1.0
-        if mv.type == PokemonType.FIRE:
-            w_mult = 1.5 if st.weather == "sun" else (0.5 if st.weather == "rain" else 1.0)
-        elif mv.type == PokemonType.WATER:
-            w_mult = 1.5 if st.weather == "rain" else (0.5 if st.weather == "sun" else 1.0)
+        sun_eff = st.weather == "sun" or atk.ability == "megasol"
+        rain_eff = st.weather == "rain" and atk.ability != "megasol"
+        if eff_move_type == PokemonType.FIRE:
+            w_mult = 1.5 if sun_eff else (0.5 if rain_eff else 1.0)
+        elif eff_move_type == PokemonType.WATER:
+            w_mult = 1.5 if rain_eff else (0.5 if sun_eff else 1.0)
 
         t_mult = 1.0
-        if PokemonType.FLYING not in atk.defensive_types() and atk.ability != "levitate":
-            if mv.type == PokemonType.ELECTRIC and st.terrain == "electric":
+        if PokemonType.FLYING not in atk.defensive_types() and atk.ability not in {"levitate", "eelevate"}:
+            if eff_move_type == PokemonType.ELECTRIC and st.terrain == "electric":
                 t_mult = 1.3
-            elif mv.type == PokemonType.GRASS and st.terrain == "grassy":
+            elif eff_move_type == PokemonType.GRASS and st.terrain == "grassy":
                 t_mult = 1.3
-            elif mv.type == PokemonType.PSYCHIC and st.terrain == "psychic":
+            elif eff_move_type == PokemonType.PSYCHIC and st.terrain == "psychic":
                 t_mult = 1.3
+        if PokemonType.FLYING not in dfn.defensive_types() and dfn.ability not in {"levitate", "eelevate"} and eff_move_type == PokemonType.DRAGON and st.terrain == "misty":
+            t_mult *= 0.5
 
-        burn_mult = 0.5 if (atk.status == Status.BRN and mv.category == MoveCategory.PHYSICAL and mid != "facade") else 1.0
+        burn_mult = 0.5 if (atk.status == Status.BRN and mv.category == MoveCategory.PHYSICAL and mid != "facade" and atk.ability != "guts") else 1.0
         scr_mult = 1.0
         if mid not in {"surgingstrikes", "wickedblow", "flowertrick"}:
             if mv.category == MoveCategory.PHYSICAL and ((dfn.is_own and st.my_reflect_turns > 0) or (not dfn.is_own and st.opp_reflect_turns > 0)):
                 scr_mult = 0.667
             elif mv.category == MoveCategory.SPECIAL and ((dfn.is_own and st.my_lightscreen_turns > 0) or (not dfn.is_own and st.opp_lightscreen_turns > 0)):
                 scr_mult = 0.667
-        item_mult = 1.3 if atk.item == "lifeorb" else 1.0
+        item_mult = 1.3 if atk.item == "lifeorb" else (1.2 if (atk.item in TYPE_BOOST_ITEMS and eff_move_type == TYPE_BOOST_ITEMS[atk.item]) else 1.0)
         sig_mult = 1.333 if (mid in {"electrodrift", "collisioncourse"} and eff >= 2.0) else 1.0
-        shell_mult = 0.5 if (dfn.ability == "terashell" and dfn.hp >= 0.999) else 1.0
+        shell_mult = 0.5 if (dfn.ability in {"terashell", "multiscale", "shadowshield"} and dfn.hp >= 0.999) else 1.0
+        is_contact = mv.category == MoveCategory.PHYSICAL and mid not in {"earthquake", "rockslide", "stoneedge", "bulldoze", "scaleshot", "iciclespear", "precipiceblades", "glaciallance"}
+        aura_mult = 0.5 if (dfn.ability == "auraguard" and is_contact) else 1.0
 
         acc = normalize_accuracy(mv.accuracy)
-        dmg_frac = float(np.clip((raw * stab * eff * spread * w_mult * t_mult * burn_mult * scr_mult * item_mult * sig_mult * shell_mult) / max(dfn.stats["hp"], 1.0), 0.0, 1.5))
+        dmg_frac = float(np.clip((raw * stab * eff * spread * w_mult * t_mult * burn_mult * scr_mult * item_mult * sig_mult * dragonize_mult * shell_mult * aura_mult) / max(dfn.stats["hp"], 1.0), 0.0, 1.5))
         if dfn.item == "focussash" and dfn.hp >= 0.999 and mid not in {"surgingstrikes", "iciclespear", "bulletseed", "rockblast", "scaleshot"}:
             dmg_frac = min(dmg_frac, 0.99)
         return dmg_frac * acc
@@ -738,9 +824,9 @@ class MultiStepMinimaxPlanner:
 
         # Terminal win/loss bonus
         term = 0.0
-        if st.opp_fainted_total >= VGC_BROUGHT_TEAM_SIZE and st.my_fainted_total < VGC_BROUGHT_TEAM_SIZE:
+        if st.opp_fainted_total >= st.brought_size and st.my_fainted_total < st.brought_size:
             term = 2.5
-        elif st.my_fainted_total >= VGC_BROUGHT_TEAM_SIZE and st.opp_fainted_total < VGC_BROUGHT_TEAM_SIZE:
+        elif st.my_fainted_total >= st.brought_size and st.opp_fainted_total < st.brought_size:
             term = -2.5
 
         # Tempo & Speed-control valuation (captures why Tailwind/TR on T1 pays off on T2!)
@@ -821,13 +907,56 @@ class MultiStepMinimaxPlanner:
                         nxt.terrain, nxt.terrain_turns = "grassy", 5
                     elif incoming.ability == "psychicsurge":
                         nxt.terrain, nxt.terrain_turns = "psychic", 5
-                elif act.kind == "move" and act.tera and actives[idx] is not None:
+                elif act.kind == "move" and act.tera and actives[idx] is not None and not nxt.is_champions:
                     if side == "my" and not nxt.my_used_tera:
                         actives[idx].is_tera = True
                         nxt.my_used_tera = True
                     elif side == "opp" and not nxt.opp_used_tera:
                         actives[idx].is_tera = True
                         nxt.opp_used_tera = True
+                elif act.kind == "move" and act.mega and actives[idx] is not None:
+                    can_side_mega = (not nxt.my_used_mega) if side == "my" else (not nxt.opp_used_mega)
+                    if can_side_mega and not actives[idx].is_mega:
+                        m_info = get_mega_forme_info(actives[idx].species, actives[idx].item)
+                        if m_info is not None:
+                            mon_m = actives[idx]
+                            mon_m.species = str(m_info["species"])
+                            mon_m.is_mega = True
+                            m_types = list(m_info["types"])
+                            if len(m_types) >= 2:
+                                mon_m.base_types = (m_types[0], m_types[1])
+                            elif len(m_types) == 1:
+                                mon_m.base_types = (m_types[0], None)
+                            mon_m.ability = str(m_info["ability"] or mon_m.ability)
+                            b_stats = dict(m_info["base_stats"] or {})
+                            for sk in ("atk", "def", "spa", "spd", "spe"):
+                                if sk in b_stats:
+                                    if nxt.is_champions:
+                                        sp = 24 if sk in {"atk", "spa", "spe"} else 16
+                                        mon_m.stats[sk] = float(compute_champions_sp_stat(int(b_stats[sk]), sp, is_hp=False))
+                                    else:
+                                        ev = 180 if sk in {"atk", "spa", "spe"} else 120
+                                        mon_m.stats[sk] = estimate_lv50_stat(int(b_stats[sk]), is_hp=False, ev_invest=ev)
+                            if side == "my":
+                                nxt.my_used_mega = True
+                            else:
+                                nxt.opp_used_mega = True
+                            # Trigger Mega entry abilities
+                            if mon_m.ability == "drought":
+                                nxt.weather, nxt.weather_turns = "sun", 5
+                            elif mon_m.ability == "drizzle":
+                                nxt.weather, nxt.weather_turns = "rain", 5
+                            elif mon_m.ability == "sandstream":
+                                nxt.weather, nxt.weather_turns = "sand", 5
+                            elif mon_m.ability == "snowwarning":
+                                nxt.weather, nxt.weather_turns = "snow", 5
+                            elif mon_m.ability == "electricsurge":
+                                nxt.terrain, nxt.terrain_turns = "electric", 5
+                            elif mon_m.ability == "intimidate":
+                                foes = nxt.opp_active if side == "my" else nxt.my_active
+                                for f in foes:
+                                    if f is not None and not f.fainted and f.item != "clearamulet":
+                                        f.boosts["atk"] = max(-6, f.boosts.get("atk", 0) - 1)
 
         # Protect states (weighted by 1 / 3^k)
         my_prot_prob = [
@@ -930,7 +1059,7 @@ class MultiStepMinimaxPlanner:
                 dfn = foes[t]
                 if dfn is None or dfn.fainted or dfn.hp <= 0.0:
                     continue
-                bypass = (mon.ability == "unseenfist" and mv.category == MoveCategory.PHYSICAL and mid not in {"earthquake", "rockslide"}) or mid == "feint"
+                bypass = (mon.ability in {"unseenfist", "piercingdrill"} and mv.category == MoveCategory.PHYSICAL and mid not in {"earthquake", "rockslide"}) or mid == "feint"
                 eff_mult = 1.0 if bypass else (1.0 - foe_prot[t])
                 if eff_mult <= 0.01:
                     continue
@@ -1067,8 +1196,8 @@ class MultiStepMinimaxPlanner:
         """Recursive simultaneous-move Zero-Sum Nash Minimax backup."""
         if (
             depth_remaining <= 0
-            or st.my_fainted_total >= VGC_BROUGHT_TEAM_SIZE
-            or st.opp_fainted_total >= VGC_BROUGHT_TEAM_SIZE
+            or st.my_fainted_total >= st.brought_size
+            or st.opp_fainted_total >= st.brought_size
         ):
             return self._evaluate_state(st, root_state), [], []
 

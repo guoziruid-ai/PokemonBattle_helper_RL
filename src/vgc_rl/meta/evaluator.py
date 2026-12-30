@@ -15,7 +15,7 @@ from poke_env.player.player import Player
 from poke_env.ps_client import AccountConfiguration, ServerConfiguration
 
 from vgc_rl.config import MetaConfig
-from vgc_rl.meta.nash import MetaAnalysisResult, analyze_meta_matrix
+from vgc_rl.meta.nash import MetaAnalysisResult, analyze_meta_matrix, wilson_interval
 from vgc_rl.teams import FixedTeamBuilder, TeamEntry, TeamPool
 
 
@@ -31,6 +31,10 @@ class MatchupStats:
     @property
     def winrate_a(self) -> float:
         return self.wins_a / self.games if self.games > 0 else 0.5
+
+    @property
+    def wilson_ci_95(self) -> tuple[float, float]:
+        return wilson_interval(self.wins_a, self.games)
 
 
 PlayerFactory = Callable[[AccountConfiguration, FixedTeamBuilder], Player]
@@ -59,31 +63,47 @@ class MetaTournamentEvaluator:
         n_games: int,
         pair_index: int,
     ) -> MatchupStats:
-        acct_a = AccountConfiguration.generate(f"MA{pair_index}", rand=True)
-        acct_b = AccountConfiguration.generate(f"MB{pair_index}", rand=True)
-        player_a = self.player_factory(acct_a, FixedTeamBuilder(team_a))
-        player_b = self.player_factory(acct_b, FixedTeamBuilder(team_b))
+        # Seat-swap symmetry: split n_games across (A=P1, B=P2) and (B=P1, A=P2) to remove P1/P2 seat bias
+        n_first = max(1, (n_games + 1) // 2) if n_games >= 1 else 0
+        n_second = max(0, n_games - n_first)
+        wins_a = 0
+        leads_a: Counter = Counter()
+        leads_b: Counter = Counter()
 
-        try:
-            await player_a.battle_against(player_b, n_battles=n_games)
-            wins_a = int(player_a.n_won_battles)
-            leads_a = Counter(
-                names for _, names in getattr(player_a, "teampreview_history", [])
-            )
-            leads_b = Counter(
-                names for _, names in getattr(player_b, "teampreview_history", [])
-            )
-            return MatchupStats(
-                team_a=team_a.team_id,
-                team_b=team_b.team_id,
-                wins_a=wins_a,
-                games=n_games,
-                top_leads_a=dict(leads_a.most_common(3)),
-                top_leads_b=dict(leads_b.most_common(3)),
-            )
-        finally:
-            await player_a.ps_client.stop_listening()
-            await player_b.ps_client.stop_listening()
+        async def _run_leg(ta: TeamEntry, tb: TeamEntry, games_leg: int, leg_tag: str, a_is_first: bool) -> None:
+            nonlocal wins_a
+            if games_leg <= 0:
+                return
+            acct_1 = AccountConfiguration.generate(f"M{leg_tag}1_{pair_index}", rand=True)
+            acct_2 = AccountConfiguration.generate(f"M{leg_tag}2_{pair_index}", rand=True)
+            p1 = self.player_factory(acct_1, FixedTeamBuilder(ta))
+            p2 = self.player_factory(acct_2, FixedTeamBuilder(tb))
+            try:
+                await p1.battle_against(p2, n_battles=games_leg)
+                if a_is_first:
+                    wins_a += int(p1.n_won_battles)
+                    leads_a.update(names for _, names in getattr(p1, "teampreview_history", []))
+                    leads_b.update(names for _, names in getattr(p2, "teampreview_history", []))
+                else:
+                    wins_a += int(p2.n_won_battles)
+                    leads_a.update(names for _, names in getattr(p2, "teampreview_history", []))
+                    leads_b.update(names for _, names in getattr(p1, "teampreview_history", []))
+            finally:
+                await p1.ps_client.stop_listening()
+                await p2.ps_client.stop_listening()
+
+        await _run_leg(team_a, team_b, n_first, "A", True)
+        if n_second > 0:
+            await _run_leg(team_b, team_a, n_second, "B", False)
+
+        return MatchupStats(
+            team_a=team_a.team_id,
+            team_b=team_b.team_id,
+            wins_a=wins_a,
+            games=n_games,
+            top_leads_a=dict(leads_a.most_common(3)),
+            top_leads_b=dict(leads_b.most_common(3)),
+        )
 
     async def run_round_robin_async(
         self,
@@ -147,6 +167,8 @@ class MetaTournamentEvaluator:
                         "wins_a": s.wins_a,
                         "games": s.games,
                         "winrate_a": s.winrate_a,
+                        "ci_low": round(s.wilson_ci_95[0], 4),
+                        "ci_high": round(s.wilson_ci_95[1], 4),
                         "top_leads_a": s.top_leads_a,
                         "top_leads_b": s.top_leads_b,
                     }
